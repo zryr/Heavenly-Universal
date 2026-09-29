@@ -1,6 +1,6 @@
 --[[
     Title: ☁️ Heaven | Aimbot
-    Version: 3.0
+    Version: 3.1
     Enhanced by: Gemini + ChatGPT
 ]]
 
@@ -29,6 +29,7 @@ local Config = {
     fovRadius = 120,
     smoothness = 0.15,
     wallCheck = false,
+    visibleCheck = false,
     teamCheck = false,
     whitelist = {},
     espLinesEnabled = true,
@@ -163,18 +164,17 @@ function MainGUI:Create()
     dragFrame.Draggable = false
     local dCorner = Instance.new("UICorner", dragFrame); dCorner.CornerRadius = UDim.new(1, 0)
 
-    -- ---------- UPDATED HITBOX: centered on handle and extends above & below ----------
+    -- centered drag hitbox frame
     local hitboxFrame = Instance.new("Frame", mainContainer)
     hitboxFrame.Name = "DragHitbox"
     hitboxFrame.Size = UDim2.new(0.85, 0, 0, 56)                    -- taller to cover above and below
     hitboxFrame.AnchorPoint = Vector2.new(0.5, 0.5)                 -- center-based anchor
-    hitboxFrame.Position = UDim2.new(0.5, 0, 1, 15)                -- center placed at bottom + 15 (matches visual handle center)
+    hitboxFrame.Position = UDim2.new(0.5, 0, 1, 15)                -- center placed at bottom + 15
     hitboxFrame.BackgroundTransparency = 1                          -- invisible but active
     hitboxFrame.ZIndex = 49
     hitboxFrame.Active = true
-    -- -------------------------------------------------------------------------------
 
-    -- header (no subtitle in main UI)
+    -- header
     local header = Instance.new("Frame", contentContainer); header.Name="Header"; header.Size=UDim2.new(1,0,0,48); header.Position=UDim2.new(0,0,0,0); header.BackgroundTransparency=1; header.ClipsDescendants=false
     local title = Instance.new("TextLabel", header);
     title.Size = UDim2.new(1, -40, 0, 32)
@@ -220,12 +220,6 @@ function MainGUI:Create()
             safeTween(target, leaveProps, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out))
         end)
     end
-
-    -- Helper functions for controls (createDivider, createToggle, createCycleButton, createSliderWithInput, createInput)
-    -- ... identical to the previous version (kept for brevity here) ...
-    -- I'll include them exactly as in your working polished script in the actual file.
-
-    -- For the sake of a complete drop-in, below are the helper functions (unchanged):
 
     local function createDivider(order)
         local d = Instance.new("Frame", scrollingFrame)
@@ -297,14 +291,51 @@ function MainGUI:Create()
         local fc = Instance.new("UICorner", sfl); fc.CornerRadius = UDim.new(1,0)
         local h = Instance.new("Frame", sf); h.Size = UDim2.new(0,16,0,16); h.AnchorPoint = Vector2.new(0.5,0.5); h.BackgroundColor3 = Color3.new(1,1,1); h.Active = true; h.ZIndex = 2
         local hc = Instance.new("UICorner", h); hc.CornerRadius = UDim.new(1,0)
-        local function u(p) p = math.clamp(p, 0, 1); local v = min + (max - min) * p; h.Position = UDim2.fromScale(p, 0.5); sfl.Size = UDim2.fromScale(p, 1); vb.Text = string.format("%.1f", v); setValue(v) end
+
+        local function applyValue(val)
+            setValue(val)
+            vb.Text = string.format("%.1f", val)
+            local p = math.clamp((val - min) / (max - min), 0, 1)
+            h.Position = UDim2.fromScale(p, 0.5)
+            sfl.Size = UDim2.fromScale(p, 1)
+        end
+
+        local function uFromRatio(p)
+            p = math.clamp(p, 0, 1)
+            local v = min + (max - min) * p
+            applyValue(v)
+        end
+
         local dr = false; local dragInput = nil
-        h.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then dr = true; dragInput = i; end end)
-        UserInputService.InputEnded:Connect(function(i) if i == dragInput then dr = false; dragInput = nil; saveSettings(); end end)
-        UserInputService.InputChanged:Connect(function(i) if i == dragInput then local p = (i.Position.X - sf.AbsolutePosition.X) / sf.AbsoluteSize.X; u(p) end end)
-        vb.FocusLost:Connect(function() local n = tonumber(vb.Text); if n then setValue(n); saveSettings(); u((n - min) / (max - min)) else u((getValue() - min) / (max - min)) end end)
-        local function ext() u((getValue() - min) / (max - min)) end
-        return ext, f
+        h.InputBegan:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+                dr = true; dragInput = i;
+            end
+        end)
+        UserInputService.InputEnded:Connect(function(i)
+            if i == dragInput then
+                dr = false; dragInput = nil; saveSettings();
+            end
+        end)
+        UserInputService.InputChanged:Connect(function(i)
+            if i == dragInput then
+                local p = (i.Position.X - sf.AbsolutePosition.X) / sf.AbsoluteSize.X
+                uFromRatio(p)
+            end
+        end)
+        vb.FocusLost:Connect(function()
+            local n = tonumber(vb.Text)
+            if n then
+                applyValue(n)
+                saveSettings()
+            else
+                applyValue(getValue())
+            end
+        end)
+        local function refreshVisuals()
+            applyValue(getValue())
+        end
+        return refreshVisuals, f
     end
 
     local function createInput(placeholder, order, callback)
@@ -322,7 +353,7 @@ function MainGUI:Create()
         return t
     end
 
-    -- Create controls and store "setter" functions in updateMethods
+    -- Controls Creation
     updateMethods.aimbot = createToggle("Aimbot", "Locks onto targets", 2, function()
         Config.aimbotEnabled = not Config.aimbotEnabled
         if Config.aimbotEnabled then
@@ -364,28 +395,33 @@ function MainGUI:Create()
         saveSettings()
     end)
 
-    updateMethods.wallCheck = createToggle("Wall Check", "Only targets visible players", 9, function()
+    updateMethods.wallCheck = createToggle("Wall Check", "Checks for obscuring walls", 9, function()
         Config.wallCheck = not Config.wallCheck
         if updateMethods.wallCheck then updateMethods.wallCheck(Config.wallCheck) end
         saveSettings()
     end)
 
-    updateMethods.teamCheck = createToggle("Team Check", "Ignores teammates", 10, function()
+    updateMethods.visibleCheck = createToggle("Visible Check", "Direct line of sight check", 10, function()
+        Config.visibleCheck = not Config.visibleCheck
+        if updateMethods.visibleCheck then updateMethods.visibleCheck(Config.visibleCheck) end
+        saveSettings()
+    end)
+
+    updateMethods.teamCheck = createToggle("Team Check", "Ignores teammates", 11, function()
         Config.teamCheck = not Config.teamCheck
         if updateMethods.teamCheck then updateMethods.teamCheck(Config.teamCheck) end
         saveSettings()
     end)
 
-    -- whitelist input now expects comma separated entries
-    updateMethods.whitelistInput = createInput("Whitelist (e.g. user1, user2)", 11, function()
+    updateMethods.whitelistInput = createInput("Whitelist (e.g. user1, user2)", 12, function()
         local text = updateMethods.whitelistInput.Text or ""
         Config.whitelist = parseWhitelist(text)
         saveSettings()
     end)
 
-    createDivider(12)
+    createDivider(13)
 
-    updateMethods.hitboxMod = createToggle("Modify Hitboxes", "Increases player hitbox size", 13, function()
+    updateMethods.hitboxMod = createToggle("Modify Hitboxes", "Increases player hitbox size", 14, function()
         Config.hitboxModEnabled = not Config.hitboxModEnabled
         if updateMethods.hitboxMod then updateMethods.hitboxMod(Config.hitboxModEnabled) end
         updateMethods.hitboxSliderFrame.Visible = Config.hitboxModEnabled
@@ -393,10 +429,10 @@ function MainGUI:Create()
         saveSettings()
     end)
 
-    updateMethods.hitboxSlider, updateMethods.hitboxSliderFrame = createSliderWithInput("Hitbox Size", 2, 10, 14, function() return Config.hitboxSize end, function(v) Config.hitboxSize = v end)
-    updateMethods.hitboxTransSlider, updateMethods.hitboxTransSliderFrame = createSliderWithInput("Hitbox Transparency", 0, 1, 15, function() return Config.hitboxTransparency end, function(v) Config.hitboxTransparency = v end)
+    updateMethods.hitboxSlider, updateMethods.hitboxSliderFrame = createSliderWithInput("Hitbox Size", 2, 100, 15, function() return Config.hitboxSize end, function(v) Config.hitboxSize = v end)
+    updateMethods.hitboxTransSlider, updateMethods.hitboxTransSliderFrame = createSliderWithInput("Hitbox Transparency", 0, 1, 16, function() return Config.hitboxTransparency end, function(v) Config.hitboxTransparency = v end)
 
-    -- Minimize handling: change container size so stroke follows
+    -- Minimize handling
     local isMinimized = false
     minimizeBtn.MouseButton1Click:Connect(function()
         isMinimized = not isMinimized
@@ -408,7 +444,7 @@ function MainGUI:Create()
 
     gui.Parent = CoreGui
 
-    -- Dragging logic (single set of variables used by both visible handle and invisible hitbox)
+    -- Dragging logic
     local dragging = false
     local dragStart = nil
     local startPos = nil
@@ -425,10 +461,8 @@ function MainGUI:Create()
         startPos = mainContainer.Position
         dragInput = input
 
-        -- ensure the visible handle becomes solid when hitbox pressed
         fadeOut:Cancel(); fadeIn:Play()
 
-        -- monitor the input end state
         input.Changed:Connect(function()
             if input.UserInputState == Enum.UserInputState.End then
                 if dragging then
@@ -448,13 +482,11 @@ function MainGUI:Create()
         fadeIn:Cancel(); fadeOut:Play()
     end
 
-    -- connect both visible handle and invisible hitbox to the same handlers
     dragFrame.InputBegan:Connect(beginDrag)
     hitboxFrame.InputBegan:Connect(beginDrag)
     dragFrame.InputEnded:Connect(endDrag)
     hitboxFrame.InputEnded:Connect(endDrag)
 
-    -- throttle movement slightly to avoid tiny CPU spikes
     local lastMove = 0
     UserInputService.InputChanged:Connect(function(input)
         if not dragging then return end
@@ -480,6 +512,7 @@ function MainGUI:Update(methods)
     if methods.espLines then methods.espLines(Config.espLinesEnabled) end
     if methods.espChams then methods.espChams(Config.espChamsEnabled) end
     if methods.wallCheck then methods.wallCheck(Config.wallCheck) end
+    if methods.visibleCheck then methods.visibleCheck(Config.visibleCheck) end
     if methods.teamCheck then methods.teamCheck(Config.teamCheck) end
     if methods.whitelistInput then methods.whitelistInput.Text = table.concat(Config.whitelist, ", ") end
     if methods.hitboxMod then methods.hitboxMod(Config.hitboxModEnabled) end
@@ -490,7 +523,7 @@ function MainGUI:Update(methods)
 end
 
 --================================================================================
---// Core Logic (robust guards; same behavior)
+--// Core Logic
 --================================================================================
 local CoreLogic = {}
 local FovCircle = nil
@@ -519,7 +552,12 @@ function CoreLogic.createCham(p)
     espHighlights[p] = h
 end
 function CoreLogic.removeCham(p) if espHighlights[p] then espHighlights[p]:Destroy(); espHighlights[p] = nil end end
+
 function CoreLogic.applyHitboxMod(p)
+    if not p or CoreLogic.isWhitelisted(p) then
+        CoreLogic.revertHitboxMod(p)
+        return
+    end
     local c = p.Character
     if not c then return end
     local r = c:FindFirstChild("HumanoidRootPart")
@@ -540,42 +578,103 @@ function CoreLogic.applyHitboxMod(p)
         end)
     end
 end
+
 function CoreLogic.revertHitboxMod(p)
-    if originalHitboxData[p] then
+    if p and originalHitboxData[p] then
         local c = p.Character
-        if c and c:FindFirstChild("HumanoidRootPart") then
-            local data = originalHitboxData[p]
-            pcall(function()
-                c.HumanoidRootPart.Size = data.Size
-                c.HumanoidRootPart.Transparency = data.Transparency
-                c.HumanoidRootPart.Material = data.Material
-                c.HumanoidRootPart.CanCollide = data.CanCollide
-            end)
+        if c then
+            local r = c:FindFirstChild("HumanoidRootPart")
+            if r then
+                local data = originalHitboxData[p]
+                pcall(function()
+                    r.Size = data.Size
+                    r.Transparency = data.Transparency
+                    r.Material = data.Material
+                    r.CanCollide = data.CanCollide
+                end)
+            end
         end
         originalHitboxData[p] = nil
     end
 end
+
 function CoreLogic.isAlive(p)
     if not p or not p.Character then return false end
     local hum = p.Character:FindFirstChildOfClass("Humanoid")
     return hum and hum.Health > 0
 end
-function CoreLogic.isVisible(part)
-    if not part then return false end
-    local cameraPos = Camera and Camera.CFrame and Camera.CFrame.Position or workspace.CurrentCamera.CFrame.Position
+
+function CoreLogic.isWallCheckPassed(part)
+    if not part or not part.Parent then return false end
+    local camera = workspace.CurrentCamera or Camera
+    if not camera then return true end
+
+    local ignoreList = {}
+    if LocalPlayer and LocalPlayer.Character then
+        table.insert(ignoreList, LocalPlayer.Character)
+    end
+    if part.Parent then
+        table.insert(ignoreList, part.Parent)
+    end
+    table.insert(ignoreList, camera)
+
+    local ok, parts = pcall(function()
+        return camera:GetPartsObscuringTarget({part.Position}, ignoreList)
+    end)
+
+    if ok and parts then
+        local solidParts = 0
+        for _, p in ipairs(parts) do
+            if p and p.CanCollide and p.Transparency < 0.75 then
+                local name = p.Name:lower()
+                if not (name:find("leaf") or name:find("leaves") or name:find("bush") or name:find("grass") or name:find("tree") or name:find("foliage") or name:find("glass") or name:find("water") or name:find("fence")) then
+                    solidParts = solidParts + 1
+                end
+            end
+        end
+        return solidParts == 0
+    end
+
+    local cameraPos = camera.CFrame.Position
     local pa = RaycastParams.new()
     pa.FilterType = Enum.RaycastFilterType.Exclude
-    pa.FilterDescendantsInstances = {}
-    if LocalPlayer and LocalPlayer.Character then table.insert(pa.FilterDescendantsInstances, LocalPlayer.Character) end
+    pa.FilterDescendantsInstances = ignoreList
+
     local direction = part.Position - cameraPos
     local r = workspace:Raycast(cameraPos, direction, pa)
     if not r then return true end
-    if r.Instance and part and r.Instance:IsDescendantOf(part.Parent) then return true end
+    if r.Instance then
+        if r.Instance:IsDescendantOf(part.Parent) then return true end
+        if not r.Instance.CanCollide or r.Instance.Transparency >= 0.75 then return true end
+    end
     return false
 end
+
+function CoreLogic.isVisible(part)
+    if not part or not part.Parent then return false end
+    local camera = workspace.CurrentCamera or Camera
+    if not camera or not camera.CFrame then return false end
+    local cameraPos = camera.CFrame.Position
+
+    local pa = RaycastParams.new()
+    pa.FilterType = Enum.RaycastFilterType.Exclude
+
+    local filterList = {}
+    if LocalPlayer and LocalPlayer.Character then
+        table.insert(filterList, LocalPlayer.Character)
+    end
+    table.insert(filterList, camera)
+    pa.FilterDescendantsInstances = filterList
+
+    local direction = part.Position - cameraPos
+    local r = workspace:Raycast(cameraPos, direction, pa)
+    if not r then return true end
+    if r.Instance and r.Instance:IsDescendantOf(part.Parent) then return true end
+    return false
+end
+
 function CoreLogic.isSameTeam(p) return LocalPlayer and p and LocalPlayer.Team and p.Team and LocalPlayer.Team == p.Team end
 
--- whitelist check supports partial matching
 function CoreLogic.isWhitelisted(p)
     if not p or not p.Name then return false end
     local name = p.Name:lower()
@@ -589,18 +688,24 @@ end
 
 function CoreLogic.getClosestTarget()
     local foundPart, bestDist = nil, Config.fovRadius
-    local center = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
+    local camera = workspace.CurrentCamera or Camera
+    if not camera or not camera.ViewportSize then return nil end
+    local center = Vector2.new(camera.ViewportSize.X/2, camera.ViewportSize.Y/2)
     for _, pl in pairs(Players:GetPlayers()) do
         if pl ~= LocalPlayer and CoreLogic.isAlive(pl) and not (Config.teamCheck and CoreLogic.isSameTeam(pl)) and not CoreLogic.isWhitelisted(pl) then
             if pl.Character then
                 local t = pl.Character:FindFirstChild(Config.targetPart)
                 if t then
-                    local s, onScreen = Camera:WorldToViewportPoint(t.Position)
+                    local s, onScreen = camera:WorldToViewportPoint(t.Position)
                     if onScreen then
                         local m = (Vector2.new(s.X, s.Y) - center).Magnitude
-                        if m < bestDist and (not Config.wallCheck or CoreLogic.isVisible(t)) then
-                            foundPart = t
-                            bestDist = m
+                        if m < bestDist then
+                            local wallPass = not Config.wallCheck or CoreLogic.isWallCheckPassed(t)
+                            local visPass = not Config.visibleCheck or CoreLogic.isVisible(t)
+                            if wallPass and visPass then
+                                foundPart = t
+                                bestDist = m
+                            end
                         end
                     end
                 end
@@ -611,7 +716,9 @@ function CoreLogic.getClosestTarget()
 end
 
 function CoreLogic.updateVisuals()
-    local i, c = 1, Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    local camera = workspace.CurrentCamera or Camera
+    if not camera or not camera.ViewportSize then return end
+    local i, c = 1, Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
     for _, p in pairs(Players:GetPlayers()) do
         if p ~= LocalPlayer then
             local alive = CoreLogic.isAlive(p)
@@ -635,7 +742,7 @@ function CoreLogic.updateVisuals()
                 if Config.espLinesEnabled then
                     local rpart = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
                     if rpart then
-                        local s, v = Camera:WorldToViewportPoint(rpart.Position)
+                        local s, v = camera:WorldToViewportPoint(rpart.Position)
                         if v then
                             if not espLines[i] then
                                 if Drawing and Drawing.new then
@@ -684,10 +791,11 @@ end
 
 function CoreLogic.start()
     RunService.RenderStepped:Connect(function(dt)
+        local camera = workspace.CurrentCamera or Camera
         if FovCircle then
             FovCircle.Radius = Config.fovRadius
-            if Camera and Camera.ViewportSize then
-                FovCircle.Position = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
+            if camera and camera.ViewportSize then
+                FovCircle.Position = Vector2.new(camera.ViewportSize.X/2, camera.ViewportSize.Y/2)
             end
             FovCircle.Visible = Config.aimbotEnabled or Config.smoothAimEnabled
         end
@@ -697,29 +805,29 @@ function CoreLogic.start()
 
         if target then
             if Config.aimbotEnabled then
-                if Camera and Camera.CFrame then
-                    local camPos = Camera.CFrame.Position
-                    Camera.CFrame = CFrame.new(camPos, target.Position)
+                if camera and camera.CFrame then
+                    local camPos = camera.CFrame.Position
+                    camera.CFrame = CFrame.new(camPos, target.Position)
                 end
             elseif Config.smoothAimEnabled then
-                if Camera and Camera.CFrame then
-                    local camPos = Camera.CFrame.Position
+                if camera and camera.CFrame then
+                    local camPos = camera.CFrame.Position
                     local targetCFrame = CFrame.new(camPos, target.Position)
                     local ratio = math.clamp(dt / math.max(Config.smoothness, 0.0001), 0, 1)
-                    Camera.CFrame = Camera.CFrame:Lerp(targetCFrame, ratio)
+                    camera.CFrame = camera.CFrame:Lerp(targetCFrame, ratio)
                 end
             end
         end
     end)
 
     RunService.Heartbeat:Connect(function()
-        if Config.hitboxModEnabled then
-            for _, p in ipairs(Players:GetPlayers()) do
-                if p ~= LocalPlayer then CoreLogic.applyHitboxMod(p) end
-            end
-        else
-            for p, _ in pairs(originalHitboxData) do
-                CoreLogic.revertHitboxMod(p)
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then
+                if Config.hitboxModEnabled and not CoreLogic.isWhitelisted(p) then
+                    CoreLogic.applyHitboxMod(p)
+                else
+                    CoreLogic.revertHitboxMod(p)
+                end
             end
         end
     end)
