@@ -161,6 +161,7 @@ local function execute(name,suite)
 end
 execute("AutoWalker checks",[====[
 local function runTests()
+options.autoRetry=false options.hop=0 options.drift=0 -- isolate manual retry and pure detour behavior
 local function point(x,z) return {pos=Vector3.new(x,0,z or 0),enabled=true,name=tostring(x)} end
 local a,b,c=point(60),point(42,10),point(22)
 add(a) add(b) add(c)
@@ -561,7 +562,10 @@ local layouts={
     {{7,7,2.6,0},{16,11,2.4,0},{26,6,2.7,0}},
     {{7,-8,2.8,1},{17,-12,2.8,2},{27,-6,2.8,1}},
     {{7,4,2.5,0},{17,-1,2.6,0},{27,4,2.6,0}},
-    {{7,11,2.7,0},{17,14,2.6,0},{27,11,2.7,0}}
+    {{7,11,2.7,0},{17,14,2.6,0},{27,11,2.7,0}},
+    -- Four useful pads, a separate sign and two isolated obstacles.
+    {{5,6,2,0},{13,0,2,0},{21,6,2,0},{29,0,2,0},
+        {9,-13,1.5,4},{23,15,1.5,6},{30,-14,1.2,3}}
 }
 local passed,total=0,0
 for i,map in ipairs(layouts) do
@@ -578,4 +582,118 @@ end
 print("ISLAND RESULTS",passed,total)
 assert(passed==total,"staggered island test failed")
 end islands()
+]====])
+execute("Continuous walking and recovery",[====[
+local function suite()
+ local function check(ok,label) assert(ok,label.." / "..status.Text) print("OK",label) end
+ local function reset()
+    stop("reset") tick(4)
+    air=0 hum.Jump=false hum.Sit=false hum.SeatPart=nil hum.FloorMaterial="Grass"
+    root.Position=up*3 root.CFrame=root.Position
+    hum.dir=Vector3.zero jumps=0
+    ground=function(x,z) return 0 end
+    pf.fail=false auto=false tweenOn=false parkour=true human=false
+    options.autoRetry=true options.keepTrying=true
+ end
+ local function path(n)
+    local r={steps={}}
+    for i=0,n do table.insert(r.steps,{pos=Vector3.new(i*12,0,0)}) end
+    add(r)
+    return r
+ end
+ check(options.autoRetry and options.keepTrying and options.hop==10 and options.drift==30,"recovery and variation defaults")
+ local rec=path(6)
+ local point={pos=Vector3.new(72,0,0)}
+ add(point)
+ for _,item in ipairs({rec,point}) do
+    reset()
+    local before=pf.computes
+    start(item)
+    local stops=0
+    for _=1,200 do
+        tick(1)
+        if root.Position.X>2 and root.Position.X<69 and hum.dir.Magnitude<.05 then stops=stops+1 end
+        if not current then break end
+    end
+    check(status.Text:match("Arrived") and stops==0,"no intermediate stops on "..item.name)
+    if item.steps then check(pf.computes==before,"flat samples bypass path computation") end
+ end
+ for _,item in ipairs({rec,point}) do
+    reset()
+    human=true chance=0 options.drift=100 options.hop=100
+    start(item)
+    local drift=0
+    for _=1,200 do
+        tick(1)
+        drift=math.max(drift,math.abs(root.Position.Z))
+        if not current then break end
+    end
+    check(jumps>0 and drift>.3 and drift<1.2 and status.Text:match("Arrived"),"open-ground variations on "..item.name)
+ end
+ reset()
+ human=true
+ ground=function(x,z) if math.abs(z)<.6 then return 0 end end
+ start(point) tick(220)
+ check(jumps==0 and root.Position.Z==0 and status.Text:match("Arrived"),"skip both variations on narrow paths")
+ reset()
+ human=true
+ local orig=workspace.Raycast
+ function workspace:Raycast(p,d)
+    if d.Y>5.5 then return {Position=p+up*5.5,Normal=up*(-1)} end
+    return orig(self,p,d)
+ end
+ start(point) tick(220)
+ check(jumps==0 and status.Text:match("Arrived"),"low headroom blocks extra jumps")
+ workspace.Raycast=orig
+ reset()
+ local hit={steps={{pos=Vector3.zero},{pos=Vector3.new(6,0,0),from=Vector3.zero,jump=true}}}
+ add(hit)
+ start(hit) tick(7)
+ air=0 hum.FloorMaterial="Grass" root.Position=Vector3.new(3,3,0)
+ tick(24)
+ check(status.Text:match("Arrived") and jumps==1,"short landing on continuous floor walks remaining distance")
+ reset()
+ ground=function(x,z) if x<1 or x>4 then return 0 end end
+ start(hit) tick(7)
+ air=0 hum.FloorMaterial="Grass" root.Position=up*3
+ tick(3)
+ check(current and current.retrying and current.index==2,"real miss queues same recorded jump")
+ tick(80)
+ check(status.Text:match("Arrived") and jumps==2,"missed jump retries from takeoff")
+ reset()
+ parkour=false pf.fail=true start(point) tick(15)
+ check(current and current.retrying,"no path queues retry")
+ pf.fail=false tick(160)
+ check(status.Text:match("Arrived"),"temporary planner failure recovers")
+ reset()
+ parkour=false pf.fail=true start(point) tick(20)
+ stop("cancel retry") tick(150)
+ check(not current and not paused and status.Text=="cancel retry","Stop cancels delayed retry")
+ reset()
+ parkour=false pf.fail=true options.keepTrying=false start(point) tick(240)
+ check(paused and not current,"bounded mode pauses after three retries")
+ reset()
+ parkour=false pf.fail=true start(point) tick(4000)
+ check(current and current.retries>=7 and current.retries<12 and #tasks==1,"persistent backoff has one worker")
+ reset()
+ mode="Single" auto=true selected=point
+ delay=2 options.delayMax=5
+ local unique={}
+ for i=1,100 do
+    local sampled=respawnDelay()
+    assert(sampled>=2 and sampled<=5)
+    unique[sampled]=true
+ end
+ check(unique[2] and unique[5],"delay range includes both limits")
+ spawned(char)
+ local ticket=pending
+ tick(15)
+ check(pending==ticket and ticket.delay>=2 and ticket.delay<=5,"one delay sampled for this spawn")
+ tick(205)
+ check(status.Text:match("Arrived"),"random delay starts route")
+ delay=0 options.delayMax=0
+ check(respawnDelay()==0,"equal endpoints give a fixed delay")
+ cleanup()
+end
+suite()
 ]====])
