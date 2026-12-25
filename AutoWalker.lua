@@ -107,10 +107,10 @@ end
 
 -- Touch-friendly compact panel. The status and Stop stay visible when folded.
 local rgb, dim = Color3.fromRGB, UDim2.new
-local ink,white,rose,muted=rgb(20,13,20),rgb(255,245,248),rgb(255,89,136),rgb(48,30,40)
-local accent,subtle,selectedBg=rgb(216,28,81),rgb(204,179,192),rgb(83,29,49)
+local ink,white,sky,muted=rgb(17,24,36),rgb(238,247,255),rgb(135,206,235),rgb(35,48,66)
+local accent,subtle,selectedBg=sky,rgb(176,197,220),rgb(35,72,104)
 local function outline(o,opacity)
-    return make("UIStroke",o,{Color=rgb(235,143,172),Transparency=opacity or .86,
+    return make("UIStroke",o,{Color=rgb(137,200,251),Transparency=opacity or .86,
         ApplyStrokeMode=Enum.ApplyStrokeMode.Border})
 end
 local function round(obj)
@@ -123,7 +123,7 @@ outline(panel,.62)
 local tint=make("Frame",panel,{BackgroundColor3=rgb(255,255,255),BorderSizePixel=0,
     Size=dim(1,0,1,0),BackgroundTransparency=.14})
 round(tint)
-make("UIGradient",tint,{Rotation=66,Color=ColorSequence.new(rgb(54,17,34),rgb(15,13,20))})
+make("UIGradient",tint,{Rotation=66,Color=ColorSequence.new(rgb(24,50,75),rgb(12,18,30))})
 local function label(parent, text, x,y,w,h)
     return make("TextLabel",parent,{Text=text,BackgroundTransparency=1,TextColor3=white,
         TextSize=14,Font=Enum.Font.GothamMedium,TextXAlignment=Enum.TextXAlignment.Left,
@@ -139,7 +139,7 @@ local function button(parent,title,x,y,width,fn)
 end
 local function active(b,on)
     b.BackgroundColor3=on and accent or muted
-    b.TextColor3=on and white or subtle
+    b.TextColor3=on and ink or subtle
 end
 -- The full row is a touch target. Its switch shows state by position and color.
 local function switch(parent,title,subtitle,y,fn)
@@ -160,8 +160,9 @@ local function switch(parent,title,subtitle,y,fn)
         BorderSizePixel=0,BackgroundColor3=white}))
     return function(on)
         track.BackgroundColor3=on and accent or ink
+        knob.BackgroundColor3=on and ink or white
         knob.Position=UDim2.fromOffset(on and 20 or 3,3)
-        row.BackgroundColor3=on and rgb(58,29,43) or muted
+        row.BackgroundColor3=on and rgb(30,60,86) or muted
     end,row
 end
 local emblem=make("Frame",panel,{Position=UDim2.fromOffset(17,17),Size=UDim2.fromOffset(17,17),
@@ -173,14 +174,14 @@ header.TextSize=18
 header.Font=Enum.Font.GothamBold
 local subtitle=label(panel,"A U T O   W A L K E R",46,28,-164,15)
 subtitle.TextSize=9
-subtitle.TextColor3=rose
+subtitle.TextColor3=sky
 header.Active = true
 local status=label(panel,"Ready to walk",14,46,-28,32)
 status.TextColor3=subtle
 status.TextWrapped = true
 status.TextSize = 13
 local rail=round(make("Frame",panel,{BackgroundColor3=muted,Position=UDim2.fromOffset(10,82),Size=dim(1,-20,0,3)}))
-local fill=round(make("Frame",rail,{BackgroundColor3=rose,Size=dim(0,0,1,0)}))
+local fill=round(make("Frame",rail,{BackgroundColor3=sky,Size=dim(0,0,1,0)}))
 local function say(s)
     if disposed then return end
     status.Text=s
@@ -199,10 +200,10 @@ local function resize(x,y)
 end
 local body = make("ScrollingFrame",panel,{BackgroundTransparency=1,BorderSizePixel=0,
     Position=UDim2.fromOffset(7,181),Size=dim(1,-14,1,-188),ScrollBarThickness=3,
-    ScrollBarImageColor3=rose,CanvasSize=UDim2.fromOffset(0,0),ScrollingDirection=Enum.ScrollingDirection.Y})
+    ScrollBarImageColor3=sky,CanvasSize=UDim2.fromOffset(0,0),ScrollingDirection=Enum.ScrollingDirection.Y})
 local controls=make("Frame",panel,{BackgroundTransparency=1,Position=UDim2.fromOffset(7,93),Size=dim(1,-14,0,84)})
 local prefs=make("ScrollingFrame",panel,{BackgroundTransparency=1,BorderSizePixel=0,
-    Position=body.Position,Size=body.Size,ScrollBarThickness=3,ScrollBarImageColor3=rose,
+    Position=body.Position,Size=body.Size,ScrollBarThickness=3,ScrollBarImageColor3=sky,
     CanvasSize=UDim2.fromOffset(0,655),ScrollingDirection=Enum.ScrollingDirection.Y,Visible=false})
 local routesTab,optionsTab
 local function showOptions(show)
@@ -228,7 +229,7 @@ fold = button(top,"–",0,0,.4,function()
 end)
 local halt = button(top,"Stop",.4,0,.6,function() stop("Stopped") end)
 halt.BackgroundColor3=selectedBg
-halt.TextColor3=rgb(255,161,186)
+halt.TextColor3=rgb(188,228,255)
 listen(gui:GetPropertyChangedSignal("AbsoluteSize"),function() resize() end)
 resize()
 header.InputBegan:Connect(function(i)
@@ -392,6 +393,168 @@ local function steer(run,pos,jump,check,precise,climb)
     return false,"Cancelled"
 end
 
+-- Map the walkable islands in a corridor, then spend search effort on the
+-- gaps between them. A large flat start should count as one island.
+local function islandRoute(run,origin,goal,edge,reach)
+    local span=flat(goal-origin)
+    local length=span.Magnitude
+    if length<9 or length>155 or math.abs(goal.Y-origin.Y)>18 then return end
+    local forward=span.Unit
+    local side=Vector3.new(-forward.Z,0,forward.X)
+    local cols=math.ceil(length/1.5)
+    local pitch=length/cols
+    local width=math.ceil(math.clamp(length*.42,13,25)/pitch)
+    local stride=2*width+3
+    local top=math.max(origin.Y,goal.Y)+10
+    local depth=top-math.min(origin.Y,goal.Y)+10
+    local cells,grid,groups={},{},{}
+    local budget=0
+    local function alive(cost)
+        budget=budget+cost
+        if budget>=156 then
+            budget=0
+            Run.Heartbeat:Wait()
+        end
+        return valid(run) and parkour
+    end
+    local function support(p)
+        local hit=cast(p+up*.85,up*(-1.7))
+        return hit and hit.Normal.Y>.67 and hit.Position
+    end
+    say("Scanning for platforms")
+    for i=-2,cols+2 do
+        for j=-width,width do
+            if not alive(1) then return end
+            local q=origin+forward*(pitch*i)+side*(pitch*j)
+            local hit=cast(Vector3.new(q.X,top,q.Z),up*(-depth))
+            if hit and hit.Normal.Y>.67 then
+                local id=i*stride+j
+                local node={p=hit.Position,id=id}
+                grid[id]=node
+                table.insert(cells,node)
+            end
+        end
+    end
+    local first,finish=grid[0],grid[cols*stride]
+    if not first or not finish or (first.p-origin).Magnitude>1 or (finish.p-goal).Magnitude>1 then return end
+    local dirs={1,-1,stride,-stride}
+    local rim={}
+    for _,seed in ipairs(cells) do
+        if not seed.group then
+            local group={}
+            table.insert(groups,group)
+            local queue={seed}
+            seed.group=group
+            local head=1
+            while head<=#queue do
+                local cell=queue[head]
+                head=head+1
+                for _,offset in ipairs(dirs) do
+                    local neighbor=grid[cell.id+offset]
+                    if not neighbor or math.abs(neighbor.p.Y-cell.p.Y)>1.1 then
+                        if not cell.boundary then
+                            cell.boundary=true
+                            table.insert(rim,cell)
+                        end
+                    elseif not neighbor.group then
+                        neighbor.group=group
+                        table.insert(queue,neighbor)
+                    end
+                end
+            end
+        end
+    end
+    if first.group==finish.group or #groups>120 or #rim>1200 then return end
+    run.islandCount=#groups
+    -- Sample back toward the edge, leaving room on the actual floor for feet.
+    local function inward(p,dir,margin)
+        local last=0
+        for n=1,12 do
+            if not support(p+dir*(n*.22)) then break end
+            last=n*.22
+        end
+        return support(p+dir*(last-margin)) or p
+    end
+    local function walkable(a,b)
+        if math.abs(a.Y-b.Y)>1.2 or cast(a+up*1.6,b-a) or cast(a+up*4.3,b-a) then return false end
+        local n=math.ceil((b-a).Magnitude/.7)
+        for k=1,n-1 do
+            if not support(a+(b-a)*(k/n)) then return false end
+        end
+        return true
+    end
+    local function room(p,dir)
+        local cross=Vector3.new(-dir.Z,0,dir.X)*.52
+        return support(p+cross) and support(p-cross) and not cast(p+up*.1,up*4.6)
+    end
+    local start=first.group
+    start.cost=0
+    start.at=origin
+    local limit=reach+3.8
+    for _=1,math.min(#groups,30) do
+        local src
+        for _,g in ipairs(groups) do
+            if g.cost and not g.done and (not src or g.cost<src.cost) then src=g end
+        end
+        if not src then return end
+        if src==finish.group then
+            if not walkable(src.at,goal) then return end
+            local chain={}
+            while src.prev do table.insert(chain,1,src) src=src.prev end
+            local plan={}
+            for _,g in ipairs(chain) do
+                if (g.prev.at-g.lip).Magnitude>.15 then
+                    table.insert(plan,{p=g.lip,takeoff=true})
+                end
+                table.insert(plan,{p=g.at,jump=true})
+            end
+            table.insert(plan,{p=goal})
+            return plan
+        end
+        src.done=true
+        local pairsByGroup={}
+        for _,a in ipairs(rim) do
+            if a.group==src then
+                if not alive(#rim/36) then return end
+                for _,b in ipairs(rim) do
+                    local dest=b.group
+                    if not dest.done and math.abs(a.p.X-b.p.X)<limit and math.abs(a.p.Z-b.p.Z)<limit then
+                        local d=(b.p-a.p).Magnitude
+                        if d<=limit then
+                            local pool=pairsByGroup[dest] or {}
+                            pairsByGroup[dest]=pool
+                            local score=d+.12*(src.at-a.p).Magnitude+.05*(b.p-goal).Magnitude
+                            table.insert(pool,{a=a.p,b=b.p,score=score})
+                        end
+                    end
+                end
+            end
+        end
+        for dest,pool in pairs(pairsByGroup) do
+            table.sort(pool,function(a,b) return a.score<b.score end)
+            local accepted=0
+            for i=1,math.min(14,#pool) do
+                if not alive(52) then return end
+                local pair=pool[i]
+                local delta=flat(pair.b-pair.a)
+                if delta.Magnitude>.5 then
+                    local dir=delta.Unit
+                    local lip=inward(pair.a,dir,pair.b.Y-pair.a.Y>1.3 and 1.15 or .55)
+                    local land=inward(pair.b,dir*(-1),.96)
+                    local gap=flat(land-lip).Magnitude
+                    local cost=src.cost+(lip-src.at).Magnitude+gap*1.5+4
+                    if (not dest.cost or cost<dest.cost) and gap>1 and room(lip,dir) and room(land,dir)
+                        and walkable(src.at,lip) and edge(lip,land)=="jump" then
+                        dest.prev,dest.at,dest.lip,dest.cost=src,land,lip,cost
+                        accepted=accepted+1
+                        if accepted>=2 then break end
+                    end
+                end
+            end
+        end
+    end
+end
+
 -- Bounded best-first search. Sample standing surfaces around each launch point,
 -- then reject gaps outside the current avatar's ballistic range or headroom.
 local function parkourPath(run,origin,goal)
@@ -477,6 +640,9 @@ local function parkourPath(run,origin,goal)
     end
     local sequence=straight()
     if sequence then return sequence end
+    local platforms=islandRoute(run,origin,goal,edge,reach)
+    if not valid(run) or not parkour then return end
+    if platforms then return platforms end
     local function key(p)
         return math.floor(p.X/1.1+.5).."/"..math.floor(p.Y+.5).."/"..math.floor(p.Z/1.1+.5)
     end
@@ -527,16 +693,24 @@ local function parkourPath(run,origin,goal)
 end
 local function traverse(run,target,goal)
     say("Finding platforms  ·  "..run.label)
+    run.islandCount=nil
+    run.parkourIssue=nil
     local steps=parkourPath(run,feet(run.root),goal)
-    if not steps or not valid(run) then return false end
+    if not steps or not valid(run) then
+        if run.islandCount then run.parkourIssue="No safe link among "..run.islandCount.." surfaces" end
+        return false
+    end
     local function changed()
         local now=resolve(target)
         return not now or (now-goal).Magnitude>2 or not parkour
     end
     for i,step in ipairs(steps) do
-        say("Parkour  ·  "..i.."/"..#steps)
-        local ok=steer(run,step.p,step.jump,changed,true)
-        if not ok then return false end
+        say((step.jump and "Jump" or step.takeoff and "Approach" or "Walk").."  ·  "..i.."/"..#steps)
+        local ok,why=steer(run,step.p,step.jump,changed,true)
+        if not ok then
+            run.parkourIssue=(why or "Blocked").." at "..i.."/"..#steps
+            return false
+        end
         if not (steps[i+1] and steps[i+1].jump) then brake() end
     end
     return not changed() and (feet(run.root)-goal).Magnitude<1.8
@@ -714,7 +888,10 @@ local function navigate(run,target,precise,canDetour)
     end
     if not valid(run) then return false,"Cancelled" end
     brake()
-    if not tweenOn then return false,reason.." · Tween off" end
+    if not tweenOn then
+        if parkour then reason=run.parkourIssue or reason end
+        return false,reason.." · Tween off"
+    end
     if not onFloor(run) then return false,"No stable launch point" end
     goal=resolve(target)
     if not goal then return false,"Target unavailable" end
@@ -1011,7 +1188,7 @@ local function mark(pos)
     if not marker then
         marker=make("Part",workspace,{Name="WalkerDestination",Shape=Enum.PartType.Ball,
             Size=Vector3.new(1,1,1),CanCollide=false,CanTouch=false,CanQuery=false,
-            Anchored=true,Material=Enum.Material.Neon,Color=rose,CastShadow=false})
+            Anchored=true,Material=Enum.Material.Neon,Color=sky,CastShadow=false})
     end
     marker.Position=pos+Vector3.new(0,.6,0)
 end
@@ -1058,7 +1235,7 @@ local pickMode=button(body,"",.67,0,.33,function()
 end)
 local function heading(text,y)
     local title=label(prefs,text,6,y,-10,28)
-    title.TextColor3=rose
+    title.TextColor3=sky
     title.Font=Enum.Font.GothamBold
     title.TextSize=11
 end
@@ -1158,7 +1335,7 @@ local empty=label(body,"Save your position, pick a target or record a walk.",8,1
 empty.TextColor3=subtle
 empty.TextWrapped=true
 local count=label(body,"Saved routes",6,133,-12,30)
-count.TextColor3=rose
+count.TextColor3=sky
 local rows=make("Frame",body,{BackgroundTransparency=1,Position=UDim2.fromOffset(0,165),Size=dim(1,-3,0,0)})
 refresh=function()
     showPark(parkour)
@@ -1209,7 +1386,7 @@ redraw=function()
         row.TextXAlignment=Enum.TextXAlignment.Left
         row.BackgroundColor3=selected==item and selectedBg or muted
         if selected==item then
-            round(make("Frame",row,{BackgroundColor3=rose,BorderSizePixel=0,
+            round(make("Frame",row,{BackgroundColor3=sky,BorderSizePixel=0,
                 Size=UDim2.fromOffset(3,20),Position=UDim2.fromOffset(1,9)}))
         end
         local toggle=button(rows,item.enabled and "On" or "Off",.78,(n-1)*43,.22,function()
@@ -1220,7 +1397,7 @@ redraw=function()
             redraw()
         end)
         toggle.BackgroundColor3=item.enabled and selectedBg or muted
-        toggle.TextColor3=item.enabled and rose or subtle
+        toggle.TextColor3=item.enabled and sky or subtle
     end
     rows.Size=dim(1,-3,0,#list*43)
     body.CanvasSize=UDim2.fromOffset(0,y+10+#list*43)
