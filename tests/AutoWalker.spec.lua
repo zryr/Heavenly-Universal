@@ -77,11 +77,17 @@ function pf:CreatePath()
    pf.computes=pf.computes+1
    pf.current=self
    coroutine.yield()
-   self.Status=pf.fail and "Fail" or "Success"
+   self.Status=(pf.fail or (pf.shore and b.X>0)) and "Fail" or "Success"
    local start=Vector3.new(a.X,0,a.Z)
    local count=math.max(1,math.ceil((start-b).Magnitude/4))
    self.pts={}
    for k=0,count do table.insert(self.pts,{Position=start+(b-start)*(k/count),Action='Walk'}) end
+   if pf.height then
+      for _,node in ipairs(self.pts) do
+         local p=node.Position
+         node.Position=Vector3.new(p.X,pf.height(p.X,p.Z) or p.Y,p.Z)
+      end
+   end
    if pf.jump and self.pts[2] then self.pts[2].Action="Jump" end
  end
  function p:GetWaypoints() return self.pts end
@@ -111,6 +117,9 @@ local tweenCount=0
 CFrame={new=function(p) return p end}
 TweenInfo={new=function(t) return t end}
 services.TweenService={Create=function(self,r,t,props)
+ if not props.CFrame then
+    return {Play=function() for key,value in pairs(props) do r[key]=value end end}
+ end
  tweenCount=tweenCount+1
  local tw={PlaybackState="Idle"}
  function tw:Play()
@@ -508,19 +517,22 @@ courseTest()
 ]====])
 
 -- Wide runway, staggered pads, then a deep finish island. Dimensions are fixtures.
--- Use a real second horizontal axis, gravity, limited acceleration and no navmesh.
+-- Use both horizontal axes, gravity and limited acceleration. The long tests
+-- add a partial path to the shore and a raised spawn above the approach.
 execute("Island crossings",[====[
 local function islands()
 local ray=workspace.Raycast
-local function trial(fps,layout,backward,offset)
+local function trial(fps,layout,backward,offset,approach)
     stop("reset")
     list={}
     tick(3)
     local dt=1/fps
     local dy,velocity,airborne=0,Vector3.zero,false
     local from,to=Vector3.new(-16,0,-3+offset),Vector3.new(49,0,-offset)
+    if approach then from=Vector3.new(-152,approach=="raised" and 6 or 0,offset*2) end
     if backward then from,to=to,from end
     local function surface(x,z)
+        if approach=="raised" and x<=-132 then return 6 end
         if x<=0 and math.abs(z)<=30 then return 0 end
         if x>=34 and math.abs(z)<=30 then return 0 end
         for _,pad in ipairs(layout) do
@@ -544,10 +556,13 @@ local function trial(fps,layout,backward,offset)
     ground=surface
     root.Position=from+up*3
     hum.FloorMaterial="Grass"
-    pf.fail=true tweenOn=false jumps=0
+    pf.height=approach=="raised" and surface or nil
+    pf.shore=approach=="partial" or approach=="raised"
+    pf.fail=not pf.shore
+    tweenOn=false jumps=0
     local item={name="Crossing",pos=to}
     add(item) start(item)
-    for t=1,15*fps do
+    for t=1,(approach and 26 or 15)*fps do
         now=now+dt
         for k=#tasks,1,-1 do
             local ok,msg=coroutine.resume(tasks[k])
@@ -605,6 +620,19 @@ for i,map in ipairs(layouts) do
 end
 print("ISLAND RESULTS",passed,total)
 assert(passed==total,"staggered island test failed")
+-- Start on the spawn side, well beyond the local island scan. No recording.
+-- Simulate both a path to the shore only and an entirely missing navmesh.
+local long=0
+for _,kind in ipairs({"partial","none","raised"}) do
+    for _,fps in ipairs({20,30,45,60,90,120}) do
+        for _,offset in ipairs({0,-7,7}) do
+            if trial(fps,layouts[5],false,offset,kind) then long=long+1
+            else print("LONG MISS",kind,fps,offset,status.Text,root.Position.X,root.Position.Z) end
+        end
+    end
+end
+print("SPAWN TO ISLAND",long,54)
+assert(long==54,"long approach failed")
 end islands()
 ]====])
 execute("Continuous walking and recovery",[====[
@@ -652,6 +680,7 @@ local function suite()
         drift=math.max(drift,math.abs(root.Position.Z))
         if not current then break end
     end
+    check(activity.drift>0 and activity.hop==jumps and subtitle.Text:match("HUMAN"),"confirmed variation counters on "..item.name)
     check(jumps>0 and drift>.3 and drift<1.2 and status.Text:match("Arrived"),"open-ground variations on "..item.name)
  end
  reset()
@@ -659,6 +688,26 @@ local function suite()
  ground=function(x,z) if math.abs(z)<.6 then return 0 end end
  start(point) tick(220)
  check(jumps==0 and root.Position.Z==0 and status.Text:match("Arrived"),"skip both variations on narrow paths")
+ check(activity.drift==0 and activity.hop==0,"no variation counted on a beam")
+ reset()
+ local first={steps={{pos=Vector3.new(132,0,0)},{pos=Vector3.new(136,0,0)}}}
+ add(first)
+ humanRow.Activated:Fire()
+ start(first)
+ tick(50)
+ check(current and current.index==1 and activity.hop>0 and activity.drift>0,"variations during first recorded approach")
+ humanRow.Activated:Fire()
+ check(not human and not subtitle.Text:match("HUMAN"),"live header follows toggle")
+ stop("Edit test")
+ check(not entry.Visible and manage.Visible and rows.Position.Y.Offset<100,"show routes before editing")
+ manage.Activated:Fire()
+ check(entry.Visible and rows.Position.Y.Offset>165,"route tools expand")
+ manage.Activated:Fire()
+ check(not entry.Visible,"route tools collapse")
+ fold.Activated:Fire()
+ check(panel.Size.Y.Offset==91 and not controls.Visible,"compact status view")
+ fold.Activated:Fire()
+ check(panel.Size.Y.Offset>91 and controls.Visible,"restore panel")
  reset()
  human=true
  local orig=workspace.Raycast
