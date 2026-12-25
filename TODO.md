@@ -9,6 +9,14 @@ The active milestone covers Percentage Speed Boost, Auto Walker and the controls
 - [ ] Add search across settings, favorites, remappable shortcuts, reduced motion, high contrast, per-profile settings and a reset dialog. Restore preferences without automatically starting actions.
 - [ ] Check small Android screens, iPad landscape, mouse and keyboard. Verify a scroll gesture never reorders a route unless it begins on the drag handle.
 
+### Long-press menu for every toggle
+
+- [ ] Long-press a toggle on touch or right-click it on desktop to open Hide, Pin and Set shortcut. A normal tap still toggles once. Cancel the hold when the finger starts scrolling. Releasing after a long press must not change the setting.
+- [ ] Hide removes the row without changing its value. Add a Hidden controls list with Restore and Restore all.
+- [ ] Pin creates one floating on/off widget that works while the main panel is minimized. Keep the widget, menu and shortcut synchronized. Support unpinning, drag to reposition, screen-edge bounds, rotation and reset. A drag must never trigger a tap.
+- [ ] Give each widget an opacity slider and live preview. Keep a global default and a reset action. Save pin, opacity and position per profile.
+- [ ] Set shortcut accepts keys and combinations such as Ctrl+A or Ctrl+Shift+K. Show the captured combination before saving, flag conflicts, and support clear or rebind. Ignore key repeat and typing in chat or text fields, including Ctrl+A for Select All.
+
 ### Relevant patterns from the source review
 
 | Reference | What it provides | Use in Heavenly UI |
