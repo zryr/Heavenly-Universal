@@ -163,9 +163,9 @@ local function tick(n)
 end
 
 ]====]
-local function execute(name,suite)
+local function execute(name,suite,fixture)
     local env=setmetatable({}, {__index=_G})
-    local chunk=assert(load(simulation.."\n"..walker.."\n"..suite,name,"t",env))
+    local chunk=assert(load(simulation.."\n"..(fixture or "").."\n"..walker.."\n"..suite,name,"t",env))
     chunk()
 end
 execute("AutoWalker checks",[====[
@@ -527,6 +527,11 @@ local function trial(fps,layout,backward,offset,approach)
     list={}
     tick(3)
     local dt=1/fps
+    local phys=layout.physics or {power=50,gravity=196.2,speed=16,air=115,ground=170}
+    workspace.Gravity=phys.gravity
+    hum.WalkSpeed,hum.JumpPower,hum.UseJumpPower=phys.speed,phys.power,not phys.height
+    hum.JumpHeight=phys.power^2/(2*phys.gravity)
+    root.AssemblyLinearVelocity=nil
     local dy,velocity,airborne=0,Vector3.zero,false
     local from,to=Vector3.new(-16,0,-3+offset),Vector3.new(49,0,-offset)
     if layout.padStart then from=Vector3.new(5,0,-4) end
@@ -544,7 +549,7 @@ local function trial(fps,layout,backward,offset,approach)
     local function wall(x,z) return layout.wall and math.abs(x+7)<.85 and math.abs(z)<11 end
     workspace.Raycast=function(self,p,d)
         -- Distant pads outside the loaded region have no collision yet.
-        if layout.stream and p.X>root.Position.X+layout.stream and p.X<34 then return nil end
+        if layout.stream and p.X>root.Position.X+layout.stream and (p.X<34 or layout.hideEnd) then return nil end
         if layout.wall then
             local n=math.max(1,math.ceil(flat(d).Magnitude/.5))
             for i=0,n do
@@ -566,6 +571,10 @@ local function trial(fps,layout,backward,offset,approach)
     local item={name="Crossing",pos=to}
     add(item) start(item)
     for t=1,(approach and 26 or 15)*fps do
+        if layout.physics then
+            dt=(1+(t%3-1)*.12)/fps
+            root.AssemblyLinearVelocity=velocity+up*dy
+        end
         now=now+dt
         for k=#tasks,1,-1 do
             local ok,msg=coroutine.resume(tasks[k])
@@ -573,20 +582,20 @@ local function trial(fps,layout,backward,offset,approach)
             if coroutine.status(tasks[k])=='dead' then table.remove(tasks,k) end
         end
         if rs.render then rs.render(dt) end
-        if hum.Jump and not airborne then dy=50 airborne=true jumps=jumps+1 end
+        if hum.Jump and not airborne then dy=phys.power airborne=true jumps=jumps+1 end
         hum.Jump=false
         local dv=hum.dir*hum.WalkSpeed-velocity
-        local limit=(airborne and 115 or 170)*dt
+        local limit=(airborne and phys.air or phys.ground)*dt
         velocity=velocity+(dv.Magnitude>limit and dv.Unit*limit or dv)
         local p=root.Position+velocity*dt
-        local y=p.Y-3+dy*dt-98.1*dt*dt
-        dy=dy-196.2*dt
+        local y=p.Y-3+dy*dt-phys.gravity*.5*dt*dt
+        dy=dy-phys.gravity*dt
         if wall(p.X,p.Z) then return false end
         local floor=surface(p.X,p.Z)
         if floor and floor<=root.Position.Y-3+.05 and y<=floor and dy<=0 then
             y=floor dy=0 airborne=false
         else airborne=true end
-        hum.FloorMaterial=airborne and 'Air' or 'Grass'
+        hum.FloorMaterial=airborne and not (phys.lag and dy>phys.power-phys.gravity*dt*1.2) and 'Air' or 'Grass'
         root.Position=Vector3.new(p.X,y+3,p.Z)
         rs.Heartbeat:Fire(dt)
         if not current or y< -6 then break end
@@ -665,6 +674,29 @@ for _,kind in ipairs({"partial","none","raised"}) do
 end
 print("SPAWN TO ISLAND",long,54)
 assert(long==54,"long approach failed")
+-- Change impulse, gravity, ground and air acceleration and frame cadence.
+-- Deliberately stream out the finish too, and simulate an actual avatar
+-- velocity signal. Include a descending final transition and a turn.
+local stress=0
+for _,fps in ipairs({20,30,45,60,90,120}) do
+    for _,variant in ipairs({
+        {speed=15,gravity=175,power=48,air=83,ground=120,height=true},
+        {speed=17,gravity=205,power=52,air=104,ground=135},
+        {speed=16,gravity=196.2,power=50,air=99,ground=147,stream=24,hideEnd=true},
+        {speed=16,gravity=196.2,power=50,air=112,ground=155,lag=true}
+    }) do
+        for _,offset in ipairs({-5,4}) do
+            local map={{5,-3,2.35,0},{13,2,2.35,1},{21,-3,2.35,2},{29,2,2.35,1}}
+            map.physics=variant
+            map.stream,map.hideEnd=variant.stream,variant.hideEnd
+            if trial(fps,map,false,offset) then stress=stress+1
+            else print("DYNAMIC MISS",fps,variant.speed,variant.stream,variant.lag,offset,jumps,status.Text,root.Position.X,root.Position.Z) end
+        end
+    end
+end
+print("DYNAMIC RESULTS",stress,48)
+assert(stress==48,"variable-physics crossings failed")
+
 end islands()
 ]====])
 execute("Continuous walking and recovery",[====[
@@ -939,6 +971,297 @@ local function suite()
     pl.Character=nil
     start(a) cleanup() tick(3)
     check(not pending and not current and #tasks==0,"cleanup cancels pending work")
+end
+suite()
+]====])
+
+-- Extra mock boundaries for V2. JSON tokens round-trip deep copies and
+-- deliberately reject Instances, Vector3 userdata stand-ins and cycles.
+-- This tests the data model, not Roblox's JSON syntax or filesystem.
+local storeFixture=[====[
+local documents,files={},{}
+local function deep(x,seen)
+    if type(x)~="table" then
+        assert(type(x)=="number" or type(x)=="boolean" or type(x)=="string","non-data value")
+        return x
+    end
+    assert(not getmetatable(x) and not seen[x],"not serializable")
+    seen[x]=true
+    local t={}
+    for k,v in pairs(x) do t[k]=deep(v,seen) end
+    seen[x]=nil
+    return t
+end
+local json={}
+function json:JSONEncode(x)
+    documents[#documents+1]=deep(x,{})
+    return "document"..#documents
+end
+function json:JSONDecode(t)
+    return deep(assert(documents[tonumber(t:match("^document(%d+)$"))],"Invalid JSON"),{})
+end
+services.HttpService=json
+game.GameId,game.PlaceId,pl.UserId=111,222,33
+Vector2={new=function(x,y) return {X=x,Y=y} end}
+local failWrite=false
+function isfile(path) return files[path]~=nil end
+function readfile(path) return assert(files[path]) end
+function writefile(path,data) files[path]=failWrite and not path:find("bak") and "truncated" or data end
+]====]
+local function extra(name,tests)
+    execute(name,tests,storeFixture)
+end
+
+extra("V2 storage and calibration",[====[
+local function suite()
+    local function check(ok,label) assert(ok,label.." / "..status.Text) print("OK",label) end
+    local a={name="Home",pos=Vector3.zero,face=Vector3.new(0,0,1),color="92DDFF"}
+    add(a)
+    local b={name="Leap",steps={{pos=Vector3.zero,takeoff=true},{pos=Vector3.new(6,0,0),jump=true,from=Vector3.zero}}}
+    add(b)
+    local run={root=root,h=hum,frameTime=1/60,char=char}
+    local p=b.steps[2].pos
+    local key=V.signature(run,a.pos,p)
+    V.beginJump(run,p)
+    run.flight.obs.jumped=true
+    V.sampleJump(run,Vector3.new(4,2,0))
+    V.endJump(run,"other surface",Vector3.new(2,0,0))
+    local e=V.learned[key]
+    check(e and e.attempts==1 and e.successes==0 and e.last.closest<3 and e.last.error==-4,"record closest point independently of failed landing")
+    local strategy=V.strategy(run,a.pos,p)
+    check(strategy.advance>0 and strategy.runway>2 and strategy.aim>0,"undershoot changes next strategy")
+    run.strategy=strategy
+    V.beginJump(run,p)
+    V.endJump(run,"other surface",Vector3.new(8,0,0))
+    strategy=V.strategy(run,a.pos,p)
+    check(strategy.advance<0 and strategy.aim<0 and e.last.bias=="long","overshoot reverses adjustment")
+    run.strategy=strategy
+    V.beginJump(run,p)
+    run.flight.obs.jumped=true
+    V.endJump(run,"landed",p)
+    check(V.strategy(run,a.pos,p).advance==strategy.advance and e.successes==1,"prefer verified approach")
+    check(V.strategy(run,a.pos,p+Vector3.new(.6,0,0)).advance==strategy.advance,"fine grid still finds a nearby calibrated jump")
+    hum.WalkSpeed=23
+    check(V.strategy(run,a.pos,p).advance==0,"changed speed invalidates calibration")
+    hum.WalkSpeed=16
+    ground=function(x) if x<.3 or x>4 then return 0 end end
+    check(V.signature(run,a.pos,p)~=key,"changed lip invalidates calibration")
+    ground=function() return 0 end
+    V.profileAction("Save as","Default")
+    local first=V.active
+    V.profileAction("Autoload")
+    check(V.db.auto==first and V.storage=="On device","set per-place autoload")
+    V.profileAction("Duplicate","Testing")
+    local second=V.profile
+    check(second~=first and #V.db.profiles==2,"duplicate uses an independent ID")
+    V.profileAction("Load")
+    check(not current and not pending and list[2].steps[2].from.X==0 and V.learned[key].successes==1,"load contact history without moving")
+    list[1].name="Changed"
+    V.profileAction("Update")
+    V.profile=first V.profileAction("Load")
+    check(list[1].name=="Home" and list[1].face.Z==1 and list[1].color=="92DDFF","updating another profile preserves original")
+    check(not pcall(V.profileAction,"Save as","default"),"prevent case-insensitive overwrite")
+    local data=V.snapshot()
+    data.settings="bad"
+    check(not pcall(V.validate,data),"reject malformed settings")
+    data=V.snapshot()
+    data.routes[1].pos={1,2}
+    check(not pcall(V.validate,data),"reject malformed point")
+    data=V.snapshot()
+    data.scope="111-333"
+    check(not pcall(V.validate,data),"reject another place")
+    check(not pcall(V.restore,"bad json") and list[1].name=="Home","bad JSON leaves live state intact")
+    local legacy=V.validate({version=1,scope="111-222",points={{name="Old",pos={2,3,4}}}})
+    check(legacy.routes[1].enabled and legacy.routes[1].pos.Y==3,"legacy triple migration")
+    V.profileAction("Import","Imported",V.export())
+    V.profileAction("Rename","Alias")
+    check(V.db.profiles[3].name=="Alias","export import rename")
+    V.profileAction("Delete")
+    check(#V.db.profiles==2 and V.db.auto==first,"delete unrelated profile")
+    failWrite=true
+    check(not pcall(V.profileAction,"Create","New") and #V.db.profiles==2,"failed verification is never acknowledged")
+    failWrite=false
+    check(files["Heavenly-111-222-33.json"]=="truncated","storage is scoped by game place and user")
+    -- Simulate a torn primary with a verified previous generation.
+    files["Heavenly-111-222-33.bak.json"]=json:JSONEncode(V.db)
+    V.boot()
+    check(V.storage=="Recovered backup" and V.active==first and not current,"recover backup and autoload safely")
+    V.profileAction("Disable autoload")
+    check(not V.db.auto,"disable autoload")
+    V.profile=first
+    V.profileAction("Delete")
+    check(not V.db.auto and not V.active,"delete active leaves workspace intact")
+    for i=1,80 do V.beginJump(run,Vector3.new(i,0,i)) V.endJump(run,"rejected",Vector3.zero) end
+    local count=0 for _ in pairs(V.learned) do count=count+1 end
+    check(count==64,"bounded learning history")
+    cleanup()
+end
+suite()
+]====])
+
+extra("V2 recovery, playback and routines",[====[
+local function suite()
+    local function check(ok,label) assert(ok,label.." / "..status.Text) print("OK",label) end
+    local function point(x,z,name)
+        local a={pos=Vector3.new(x,0,z or 0),name=name}
+        add(a) return a
+    end
+    local function reset()
+        stop("reset") tick(4) root.Position=up*3 air=0 hum.Jump=false hum.Sit=false hum.Health=100
+        hum.FloorMaterial="Grass" hum.dir=Vector3.zero jumps=0 tweenOn=false parkour=true pf.fail=false
+        options.autoRetry=false options.delayEnabled=false
+        ground=function() return 0 end
+    end
+    reset()
+    pf.fail=true
+    ground=function(x,z) if x<=1 or x>=19 or (z>=9 and z<=11.1) then return 0 end end
+    local bridge=point(23)
+    start(bridge)
+    local maxZ,bad=0,false
+    for _=1,260 do
+        tick(1) maxZ=math.max(maxZ,root.Position.Z)
+        if not ground(root.Position.X,root.Position.Z) then bad=true end
+        if not current then break end
+    end
+    check(not bad and maxZ>=9 and jumps==0 and status.Text:match("Arrived"),"side bridge crosses on foot with navmesh offline")
+    reset()
+    local r={name="Disconnected",steps={{pos=Vector3.new(-20,0,0)},{pos=Vector3.new(3,0,0)},{pos=Vector3.new(16,0,0)}}}
+    add(r)
+    pf.fail=true
+    ground=function(x) if x>=-4 then return 0 end end
+    start(r) tick(500)
+    check(status.Text:match("Arrived") and root.Position.X>15 and tweenCount==0,"smart entry recovers unreachable first point")
+    root.Position=up*3 V.settings.entry="Beginning"
+    start(r) tick(450)
+    check(paused and paused.index==1,"strict entry never silently skips start")
+    reset()
+    V.settings.entry="Nearest"
+    root.Position=Vector3.new(3,3,0) r.reverse=true
+    start(r) tick(3)
+    check(current and current.index>1 and root.Position.X<=3,"nearest entry respects reverse playback order")
+    reset()
+    V.settings.entry="Smart"
+    local a,b=point(12),point(22)
+    local g={id=V.uid(),name="Pair",items={a.id,b.id},shuffle=false}
+    V.groups={g}
+    local routine={id=V.uid(),kind="routine",name="Circuit",count=1,loop=false,enabled=true,steps={
+        {kind="group",ref=g.id,enabled=true,delay="0s",failure="Retry"},
+        {kind="wait",enabled=true,delay="3s",failure="Retry"},
+        {kind="route",ref=a.id,enabled=true,delay="0s",failure="Stop"}}}
+    V.routines={routine}
+    mode="Random"
+    local q=V.expand(routine)
+    check(q[1].ref==a.id and q[2].ref==b.id and #q==4,"ordered group ignores outer random mode")
+    r.enabled=false bridge.enabled=false
+    local first=V.chooseNext("Random",nil)
+    r.enabled=true bridge.enabled=true
+    check(first==a and V.chooseNext("Random",first)==b,"group batch remains ordered between random draws")
+    check(V.used(a.id)==g.name and V.used(g.id)==routine.name,"detect dependencies before deletion")
+    local invalid=V.snapshot()
+    invalid.groups={{id=g.id,name="Loop",shuffle=false,items={g.id}}}
+    check(not pcall(V.validate,invalid),"reject recursive group")
+    V.restore(V.export())
+    routine=V.routines[1]
+    start(routine) tick(52)
+    check(current and current.cursor==3 and current.remaining>0 and root.Position.X>20,"routine runs two routes then waits")
+    pause() tick(5)
+    check(paused.item==routine and paused.remaining and paused.cursor==3,"pause preserves routine cursor and wait")
+    start(paused.item,paused) tick(2)
+    activity.nextButton.Activated:Fire() tick(60)
+    check(status.Text:match("Arrived") and root.Position.X<14,"skip wait and finish next route")
+    reset()
+    V.settings.recovery="Continue routine"
+    start(routine) tick(24)
+    local prior=current.cursor
+    hum.Health=0 tick(1)
+    check(pending and pending.resume.cursor==prior,"retain interrupted routine step")
+    hum.Health=100 tick(170)
+    check(status.Text:match("Arrived"),"routine finishes after respawn")
+    reset()
+    V.settings.recovery="Resume checkpoint"
+    start(list[2]) tick(8)
+    local checkpoint=current.index
+    hum.Health=0 tick(1)
+    check(pending and pending.resume.nearest and pending.resume.index==checkpoint,"preserve recording checkpoint on death")
+    hum.Health=100 tick(100)
+    check(status.Text:match("Arrived"),"resume from reachable checkpoint after death")
+    reset()
+    local leap={name="Gap",steps={{pos=Vector3.zero},{pos=Vector3.new(6,0,0),jump=true,from=Vector3.zero}}}
+    add(leap) start(leap) tick(4)
+    hum.Health=0 tick(1)
+    check(V.lastKey and V.learned[V.lastKey].last.died and pending,"death in flight is never counted as success")
+    local trace=json:JSONDecode(V.trace())
+    check(#trace.attempts>=1 and #trace.attempts<=16 and trace.attempts[#trace.attempts].jump.died,"export measured flight trace")
+    for i=1,40 do V.log({issue=tostring(i)}) end
+    check(#V.history==16 and V.history[1].issue=="25","diagnostic history is bounded")
+    reset()
+    local friendRoot={Position=Vector3.new(23,3,0),Parent=char}
+    local friendChar={FindFirstChild=function() return friendRoot end,FindFirstChildOfClass=function() return {Health=100} end}
+    local friend={Name="Friend",DisplayName="Test",Character=friendChar,UserId=998}
+    services.Players.GetPlayers=function() return {pl,friend} end
+    local f={kind="follow",enabled=true,user=998,name="Test",continuous=true}
+    start(f) tick(55)
+    local x=root.Position.X
+    check(current and x>14 and x<19,"follow stands off from the target")
+    local computes=pf.computes
+    tick(35)
+    check(pf.computes==computes,"follow deadband prevents repeated path requests")
+    friend.Character=nil tick(14)
+    friendRoot.Position=Vector3.new(40,3,0)
+    friend.Character=friendChar tick(70)
+    check(current and root.Position.X>30,"follow reacquires a moving respawned friend")
+    services.Players.GetPlayers=function() return {pl} end
+    tick(20)
+    check(not current and status.Text:match("Player left"),"leaving ends follow")
+    reset()
+    human=true V.settings.idle=true V.settings.idleTime="1s" V.settings.idleChance=100 V.settings.idleJump=0
+    V.settings.idleDistance=1
+    local home=point(0)
+    start(home) tick(100)
+    check(current and current.phase=="Idle" and flat(root.Position).Magnitude<1.4,"safe post-arrival idle stays near the point")
+    stop("Stop idle") tick(30)
+    check(not current and #tasks==0,"idle cancels cleanly")
+    human=false
+    -- Backoff, death recovery and explicit Stop cannot start a root tween.
+    reset()
+    local before=tweenCount
+    local unreachable=point(30)
+    parkour=false tweenOn=false pf.fail=true options.autoRetry=true
+    start(unreachable) tick(16)
+    hum.Health=0 tick(2) hum.Health=100 tick(50)
+    stop("Stop") tick(20)
+    check(tweenCount==before and not pending and not current,"disabled tween stays off through respawn and backoff")
+    reset()
+    local frame={LookVector=Vector3.new(1,0,0)}
+    CFrame.lookAt=function(p,target) return {eye=p,at=target} end
+    local cam={CFrame=frame,CameraType="Custom",CameraSubject=hum}
+    workspace.CurrentCamera=cam V.settings.reduced=true
+    local loc=root.Position
+    V.previewPoint(home)
+    check(cam.CameraType=="Scriptable" and root.Position==loc,"camera preview never moves character")
+    tick(160)
+    check(cam.CameraType=="Custom" and cam.CFrame==frame and not V.camera,"preview automatically restores camera")
+    V.previewPoint(home) V.restoreCamera()
+    check(cam.CameraType=="Custom" and cam.CameraSubject==hum,"cancel restores camera subject")
+    V.settings.markers="Enabled" V.settings.lines=true V.settings.numbers=true
+    selected=leap V.targets()
+    check(#V.source>=3 and V.source[#V.source].link,"numbered checkpoint and route overlay")
+    V.settings.markers="Off" V.targets()
+    check(#V.source==0,"disable waypoint overlay")
+    V.settings.markers="Selected"
+    for _,p in ipairs({"Menu","Appearance","Map","Diagnostics","Follow","Routines","Groups","Editor","Profiles","Recovery","Variation"}) do
+        V.open(p) tick(6) check(V.extra.Visible and V.extra.CanvasSize.Y.Offset>20,"render "..p)
+    end
+    for _,size in ipairs({{320,560},{280,310},{568,290},{932,430},{384,830}}) do
+        gui.AbsoluteSize={X=size[1],Y=size[2]}
+        V.settings.scale=135 resize(999,999)
+        check(panel.Position.X.Offset+panel.Size.X.Offset*V.scale.Scale<=size[1]+.01 and
+            panel.Position.Y.Offset+panel.Size.Y.Offset*V.scale.Scale<=size[2]+.01,"scaled bounds "..size[1].."x"..size[2])
+    end
+    for i=1,25 do start(routine) tick(1) stop("cancel") end
+    tick(30)
+    check(not current and not pending and #tasks==0,"rapid routine cancellation drains workers")
+    cleanup()
 end
 suite()
 ]====])

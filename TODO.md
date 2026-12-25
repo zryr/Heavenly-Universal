@@ -57,7 +57,8 @@ The supplied RScripts v1.1 source records original part properties, a useful cle
 
 - [ ] Evaluate developer-authored shortcuts for unreachable destinations. Offer explicit choices such as walk only, ride a moving platform or use a designated teleport pad. Show the choice before travel. Test an unavailable destination and a disappearing platform. Interpolation alone does not guarantee a clear route.
 - [ ] Separate sandbox options for jump strength, repeated jumps, fixed speed, translation-based movement, collision testing, camera FOV, rejoin and cooldown testing. Keep these independent of Percentage Speed Boost. Restore the latest valid settings on exit.
-- [ ] Consider saved route profiles across sessions, versioned per map. Detect missing landmarks before starting. Let players repair a route from its first broken step.
+- [x] Add versioned route profiles, checkpoint editing and measured jump history in [Auto Walker V2](AutoWalker.md). Device storage depends on the host. Studio can use JSON import and export.
+- [ ] Validate the Studio course with touch controls on R6, R15 and custom movement controllers. Collect traces for failed crossings and check streamed or moving landmarks before playback.
 
 ## 6. Admin tools
 
