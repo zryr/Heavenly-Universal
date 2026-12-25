@@ -132,6 +132,11 @@ end
 local rgb, dim = Color3.fromRGB, UDim2.new
 local ink,white,sky,muted=rgb(17,24,36),rgb(238,247,255),rgb(135,206,235),rgb(35,48,66)
 local accent,subtle,selectedBg=sky,rgb(176,197,220),rgb(35,72,104)
+-- Cosmetic tweens never touch the avatar. Roblox replaces an in-progress
+-- interpolation when the same property is animated again.
+local function animate(obj,props,duration)
+    TweenService:Create(obj,TweenInfo.new(duration or .16,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),props):Play()
+end
 local function outline(o,opacity)
     return make("UIStroke",o,{Color=rgb(137,200,251),Transparency=opacity or .86,
         ApplyStrokeMode=Enum.ApplyStrokeMode.Border})
@@ -181,11 +186,19 @@ local function switch(parent,title,subtitle,y,fn)
     outline(track,.73)
     local knob=round(make("Frame",track,{Size=UDim2.fromOffset(14,14),
         BorderSizePixel=0,BackgroundColor3=white}))
+    local previous
     return function(on)
-        track.BackgroundColor3=on and accent or ink
-        knob.BackgroundColor3=on and ink or white
-        knob.Position=UDim2.fromOffset(on and 20 or 3,3)
-        row.BackgroundColor3=on and rgb(30,60,86) or muted
+        on=not not on
+        if previous==on then return end
+        local function update(o,values)
+            if previous==nil then
+                for k,v in pairs(values) do o[k]=v end
+            else animate(o,values) end
+        end
+        update(track,{BackgroundColor3=on and accent or ink})
+        update(knob,{BackgroundColor3=on and ink or white,Position=UDim2.fromOffset(on and 20 or 3,3)})
+        update(row,{BackgroundColor3=on and rgb(30,60,86) or muted})
+        previous=on
     end,row
 end
 local emblem=make("Frame",panel,{Position=UDim2.fromOffset(17,17),Size=UDim2.fromOffset(17,17),
@@ -195,9 +208,10 @@ make("Frame",emblem,{BackgroundColor3=white,Size=UDim2.fromOffset(5,5),Position=
 local header=label(panel,"Heavenly",45,4,-160,27)
 header.TextSize=18
 header.Font=Enum.Font.GothamBold
-local subtitle=label(panel,"A U T O   W A L K E R",46,28,-164,15)
+local subtitle=label(panel,"A U T O   W A L K E R",46,28,-150,15)
 subtitle.TextSize=9
 subtitle.TextColor3=sky
+subtitle.Size=dim(.61,-47,0,15)
 header.Active = true
 local status=label(panel,"Ready to walk",14,46,-28,32)
 status.TextColor3=subtle
@@ -205,6 +219,16 @@ status.TextWrapped = true
 status.TextSize = 13
 local rail=round(make("Frame",panel,{BackgroundColor3=muted,Position=UDim2.fromOffset(10,82),Size=dim(1,-20,0,3)}))
 local fill=round(make("Frame",rail,{BackgroundColor3=sky,Size=dim(0,0,1,0)}))
+local activity={drift=0,hop=0}
+function activity.show()
+    if disposed then return end
+    subtitle.Text=human and ("HUMAN  ·  Drift "..activity.drift.."   Hop "..activity.hop) or "A U T O   W A L K E R"
+    subtitle.TextColor3=human and rgb(139,235,216) or sky
+end
+function activity.count(kind)
+    activity[kind]=activity[kind]+1
+    activity.show()
+end
 local function say(s)
     if disposed then return end
     if status.Text==s then return end
@@ -216,16 +240,21 @@ local function say(s)
     status.TextColor3=waiting and color or white
     local done,total=s:match("(%d+)/(%d+)$")
     local ratio=done and tonumber(total)>0 and tonumber(done)/tonumber(total)
-    fill.Size=dim(ratio or (s:match("^Arrived") and 1 or 0),0,1,0)
+    local fraction=ratio or (s:match("^Arrived") and 1 or 0)
+    if activity.progress~=fraction then
+        activity.progress=fraction
+        animate(fill,{Size=dim(fraction,0,1,0)},.18)
+    end
 end
 local folded, drag
-local function resize(x,y)
+local function resize(x,y,smooth)
     local area = gui.AbsoluteSize
-    local w = math.min(376,math.max(258,area.X-8))
+    local w = math.min(area.Y<440 and 334 or 365,math.max(258,area.X-8))
     local height = folded and 91 or math.min(530,math.max(265,area.Y-16))
-    panel.Size = UDim2.fromOffset(w,height)
-    panel.Position = UDim2.fromOffset(math.clamp(x or panel.Position.X.Offset,0,math.max(0,area.X-w)),
+    local pos=UDim2.fromOffset(math.clamp(x or panel.Position.X.Offset,0,math.max(0,area.X-w)),
         math.clamp(y or panel.Position.Y.Offset,0,math.max(0,area.Y-height)))
+    if smooth then animate(panel,{Position=pos,Size=UDim2.fromOffset(w,height)},.2)
+    else panel.Position=pos panel.Size=UDim2.fromOffset(w,height) end
 end
 local body = make("ScrollingFrame",panel,{BackgroundTransparency=1,BorderSizePixel=0,
     Position=UDim2.fromOffset(7,181),Size=dim(1,-14,1,-188),ScrollBarThickness=3,
@@ -243,9 +272,12 @@ for i,page in ipairs({body,prefs,recovery}) do
         for _,v in ipairs(tabs) do
             local on=v.page==page
             v.page.Visible=on
-            v.button.BackgroundTransparency=on and 0 or .66
-            v.button.TextColor3=on and sky or subtle
-            v.button.BackgroundColor3=on and selectedBg or muted
+            animate(v.button,{BackgroundTransparency=on and 0 or .66,
+                TextColor3=on and sky or subtle,BackgroundColor3=on and selectedBg or muted})
+            if on then
+                v.line.Size=dim(.1,0,0,2)
+                animate(v.line,{Size=dim(.5,0,0,2)},.2)
+            end
             v.line.Visible=on
         end
     end)
@@ -262,7 +294,7 @@ fold = button(top,"–",0,0,.4,function()
     folded = not folded
     controls.Visible = not folded
     fold.Text = folded and "+" or "–"
-    resize()
+    resize(nil,nil,true)
 end)
 local halt = button(top,"Stop",.4,0,.6,function() stop("Stopped") end)
 halt.BackgroundColor3=selectedBg
@@ -445,7 +477,16 @@ local function steer(run,pos,jump,check,precise,climb,style,takeoff,turn)
             or precise and .42 or 1.3
         local height=pos.Y-root.Position.Y
         if style and human and not jump then
-            local along=flat(root.Position-style.start):Dot(style.axis)
+            local moved=flat(root.Position-style.start)
+            local along=moved:Dot(style.axis)
+            if not style.driftSeen and style.side.Magnitude>0 and moved:Dot(style.side.Unit)>.25 then
+                style.driftSeen=true
+                activity.count("drift")
+            end
+            if style.hopIssued and not floor and now-style.hopIssued<.45 then
+                style.hopIssued=nil
+                activity.count("hop")
+            end
             local f=math.clamp((along+2)/style.length,0,1)
             local arc=math.sin(f*math.pi)^2
             if distance>2 and options.drift>0 then
@@ -455,7 +496,7 @@ local function steer(run,pos,jump,check,precise,climb,style,takeoff,turn)
             if style.hop and options.hop>0 and along>=1 and floor then
                 style.hop=false
                 local v,g=motion(h)
-                if distance>2*v/g*h.WalkSpeed+1.4 then launch(h) end
+                if distance>2*v/g*h.WalkSpeed+1.4 then style.hopIssued=now launch(h) end
             end
         end
         if climb and height>-.8 then
@@ -919,9 +960,14 @@ local function traverse(run,target,goal)
     run.parkourIssue=nil
     local steps=parkourPath(run,feet(run.root),goal)
     if not steps or not valid(run) then
-        if run.islandCount then
+        local distance=flat(goal-feet(run.root)).Magnitude
+        if distance>155 then
+            run.parkourIssue="Approach blocked · "..math.ceil(distance).." studs left"
+        elseif run.islandCount then
             local v,g=motion(run.h)
-            run.parkourIssue=string.format("Blocked · %d surfaces · jump ~%.1f studs",run.islandCount,2*v/g*run.h.WalkSpeed)
+            run.parkourIssue=string.format("%d surfaces · jump ~%.1f studs",run.islandCount,2*v/g*run.h.WalkSpeed)
+        elseif not run.item.steps and valid(run) then
+            run.parkourIssue=string.format("No route · %.0f studs · height %+.0f",distance,goal.Y-feet(run.root).Y)
         end
         return false
     end
@@ -1007,7 +1053,7 @@ local humanStatus="One chance per walk · choose another saved point"
 local humanInfo
 local function reportHuman(text)
     humanStatus=text
-    if humanInfo and not disposed then humanInfo.Text=text end
+    if humanInfo and not disposed then humanInfo.Text="Detour  ·  "..text end
 end
 local function tryDetour(run,goal)
     if not human or run.tried or not valid(run) or seated(run.h) or not grounded(run.h) then return false end
@@ -1026,10 +1072,60 @@ local function tryDetour(run,goal)
     reportHuman(run.via and "Detour to "..run.via.name or "No nearby enabled point · staying on route")
     return run.via~=nil
 end
+-- A disconnected destination can still have a long, navigable approach.
+-- Look back from the goal across the gap for a broad patch of mainland.
+-- The local platform planner should spend its budget on the crossing.
+local function approaches(run,origin,goal)
+    local span=flat(origin-goal)
+    local length=span.Magnitude
+    local points={}
+    local axis=span.Unit
+    local side=Vector3.new(-axis.Z,0,axis.X)
+    local top=math.max(goal.Y,origin.Y)+12
+    local depth=top-math.min(goal.Y,origin.Y)+24
+    local function floor(p)
+        local hit=cast(Vector3.new(p.X,top,p.Z),up*(-depth))
+        if hit and hit.Normal.Y>.78 and math.abs(hit.Position.Y-goal.Y)<=16 then return hit.Position end
+    end
+    local offset=run.retries and run.retries%3 or 0
+    for i=0,2 do
+        local lateral=({0,12,-12})[1+(i+offset)%3]
+        local broken=false
+        for d=4,math.min(120,length-14),4 do
+            if not valid(run) or not parkour then return {} end
+            local p=floor(goal+axis*d+side*lateral)
+            if not p then broken=true end
+            if p and d>=32 and (broken or d>=72) and floor(p+side*6) and floor(p-side*6)
+                and floor(p-axis*6) and floor(p+axis*6)
+                and openFloor(p-axis*6,p+axis*6,5,5) then
+                table.insert(points,p)
+                break
+            end
+            if d%32==0 then Run.Heartbeat:Wait() end
+        end
+    end
+    return points
+end
+
+-- If the navmesh is missing altogether, advance only across verified open
+-- floor. Keep the movement command active between adjacent strips.
+local function walkApproach(run,target)
+    for _=1,32 do
+        if not valid(run) or not parkour or not grounded(run.h) then return false end
+        local a=feet(run.root)
+        local delta=target.pos-a
+        if delta.Magnitude<=1.6 then return true end
+        local b=a+delta.Unit*math.min(22,delta.Magnitude)
+        if not openFloor(a,b,.95,4.8) then return false end
+        say("Approach  ·  "..math.ceil(delta.Magnitude).." studs")
+        if not steer(run,b,false,nil,false,false,variation(run,a,b)) then return false end
+    end
+    return false
+end
 local function navigate(run,target,precise,canDetour)
     local reason = "Unreachable"
     run.seat=target.seat
-    for attempt=1,3 do
+    for attempt=1,(target.approach and 1 or 3) do
         if not valid(run) then return false,"Cancelled" end
         if not onFloor(run) then return false,"Need ground or seat release" end
         if intended(run) then return true end
@@ -1094,7 +1190,8 @@ local function navigate(run,target,precise,canDetour)
                 end
                 run.progress = n.."/"..#pts
                 say(run.label.."  ·  "..run.progress)
-                local style=not jump and not climb and not target.seat and not run.item.steps
+                local style=not jump and not climb and not target.seat
+                    and (not run.item.steps or run.styleAllowed)
                     and (n==#pts or pts[n+1].Action==Enum.PathWaypointAction.Walk)
                     and variation(run,anchor,node.Position)
                 reached,reason = steer(run,node.Position,jump,changed,precise and n==#pts,climb,style)
@@ -1121,15 +1218,38 @@ local function navigate(run,target,precise,canDetour)
             reason="No connected path"
             if ok and attempt>=2 then break end
         end
-        if attempt<3 and not waitFor(run,.25*attempt) then return false,"Cancelled" end
+        if not target.approach and attempt<3 and not waitFor(run,.25*attempt) then return false,"Cancelled" end
     end
     if not valid(run) or target==run.via then return false,reason end
+    if target.approach then
+        if not parkour then return false,"Parkour disabled" end
+        return walkApproach(run,target),"Approach blocked"
+    end
     brake()
     if not onFloor(run) then return false,"No stable launch point" end
     local goal=resolve(target)
     if not goal then return false,"Target unavailable" end
     if parkour then
         local launchAt=feet(run.root)
+        if not run.item.steps and flat(goal-launchAt).Magnitude>74 then
+            local label=run.label
+            say("Finding a route to the edge")
+            for _,p in ipairs(approaches(run,launchAt,goal)) do
+                if not valid(run) or not parkour then return false,"Cancelled" end
+                run.label="Approach"
+                local reached=navigate(run,{pos=p,approach=true},false,false)
+                run.label=label
+                run.seat=target.seat
+                if not valid(run) then return false,"Cancelled" end
+                brake()
+                if not onFloor(run) then return false,"Waiting for ground" end
+                if reached or flat(goal-feet(run.root)).Magnitude<74 then break end
+            end
+            if not valid(run) or not parkour then return false,"Cancelled" end
+            goal=resolve(target)
+            if not goal then return false,"Target unavailable" end
+            launchAt=feet(run.root)
+        end
         if traverse(run,target,goal) then return true end
         if valid(run) and parkour and (feet(run.root)-launchAt).Magnitude>1.5 then
             brake()
@@ -1194,7 +1314,7 @@ end
 local function travel(run)
     local item=run.item
     run.label=item.name
-    if human and not run.tried then reportHuman("Waiting for a safe point on "..item.name) end
+    if human and not run.tried then reportHuman("Looking for a safe midpoint") end
     if not item.steps then
         local ok,msg=walkLeg(run,item,false,not item.seat)
         if ok then sitAt(run,item.seat) end
@@ -1223,7 +1343,7 @@ local function travel(run)
             local safe=not step.takeoff and not step.seat and not (following and following.jump)
             local middle=run.index>=math.max(2,math.ceil(#steps/2))
             local exact=step.takeoff or (following and following.jump) or run.index==#steps
-            run.styleAllowed=safe and not step.wait and run.index>1 and not steps[run.index-1].jump
+            run.styleAllowed=safe and not step.wait and (run.index==1 or not steps[run.index-1].jump)
             ok,msg=walkLeg(run,step,exact,middle and safe)
             if ok and safe and middle and following and tryDetour(run,steps[#steps].pos) then
                 ok,msg=walkLeg(run,step,true,false)
@@ -1297,6 +1417,8 @@ start = function(item,resume)
     spawnState.skip=nil
     local run={item=item,char=player.Character,h=h,root=root,index=resume and resume.index or 1,
         tried=resume and resume.tried,via=resume and resume.via,replanIndex=resume and resume.replanIndex}
+    if not resume or resume.replanIndex then activity.drift,activity.hop=0,0 end
+    activity.show()
     current,last,selected=run,item,item
     say("Planning  ·  "..item.name)
     redraw()
@@ -1494,6 +1616,7 @@ end
 
 local play=button(controls,"Start",0,0,.33,function()
     if pending then stop("Start cancelled")
+    elseif current and current.item~=selected and selected and selected.enabled then start(selected)
     elseif current then pause()
     elseif paused then start(paused.item,paused)
     else start(selected) end
@@ -1620,7 +1743,7 @@ listen(delayUI.field.FocusLost,function()
     end
     delayUI.field.Text=delayUI.value
 end)
-local showHuman=switch(prefs,"Human Mode","Vary movement on open ground",306,function()
+local showHuman,humanRow=switch(prefs,"Human Mode","Drift and hop on open ground",306,function()
     human=not human
     reportHuman(human and "One chance per walk · add nearby points" or "Movement variation off")
     refresh()
@@ -1632,10 +1755,10 @@ humanInfo=label(prefs,humanStatus,9,497,-18,46)
 humanInfo.TextWrapped=true
 humanInfo.TextColor3=subtle
 humanInfo.TextSize=12
-local entry=round(make("TextBox",body,{Position=UDim2.fromOffset(2,49),Size=dim(.65,-4,0,38),
+local entry=round(make("TextBox",body,{Position=UDim2.fromOffset(2,91),Size=dim(.65,-4,0,38),
     ClearTextOnFocus=false,Text="",PlaceholderText="Route name",TextColor3=white,
     Font=Enum.Font.Gotham,TextSize=14,BackgroundColor3=muted,ClipsDescendants=true}))
-local rename=button(body,"Rename",.65,49,.35,function()
+local rename=button(body,"Rename",.65,91,.35,function()
     local s=entry.Text:match("^%s*(.-)%s*$")
     if selected and #s>0 and #s<=64 then selected.name=s redraw() else say("Select a route and enter a short name") end
 end)
@@ -1643,9 +1766,9 @@ local function shift(by)
     local i=table.find(list,selected)
     if i and list[i+by] then list[i],list[i+by]=list[i+by],list[i] redraw() end
 end
-local earlier=button(body,"Up",0,94,.2,function() shift(-1) end)
-local later=button(body,"Down",.2,94,.25,function() shift(1) end)
-local duplicate=button(body,"Copy",.45,94,.25,function()
+local earlier=button(body,"Up",0,135,.2,function() shift(-1) end)
+local later=button(body,"Down",.2,135,.25,function() shift(1) end)
+local duplicate=button(body,"Copy",.45,135,.25,function()
     if selected then
         local item=table.clone(selected)
         item.name=selected.name.." copy"
@@ -1653,7 +1776,7 @@ local duplicate=button(body,"Copy",.45,94,.25,function()
     end
 end)
 local confirm
-local remove=button(body,"Delete",.7,94,.3,function()
+local remove=button(body,"Delete",.7,135,.3,function()
     if not selected then return end
     if confirm~=selected then
         confirm=selected
@@ -1679,10 +1802,18 @@ local showReverse,reverseRow=switch(body,"Reverse playback",nil,0,function()
     say(selected.reverse and "Reverse · last point to first" or "Forward · first point to last")
     redraw()
 end)
-local empty=label(body,"Save your position, pick a target or record a walk.",8,136,-20,56)
+local empty=label(body,"Save your position, pick a target or record a walk.",8,146,-20,56)
 empty.TextColor3=subtle
 empty.TextWrapped=true
-local count=label(body,"Saved routes",6,133,-12,30)
+local editOpen=false
+local manage=button(body,"Edit",.74,47,.26,function()
+    editOpen=not editOpen
+    confirm=nil
+    redraw()
+end)
+local count=label(body,"Saved routes",6,49,-104,34)
+count.Font=Enum.Font.GothamBold
+count.TextSize=12
 count.TextColor3=sky
 local rows=make("Frame",body,{BackgroundTransparency=1,Position=UDim2.fromOffset(0,165),Size=dim(1,-3,0,0)})
 refresh=function()
@@ -1693,11 +1824,14 @@ refresh=function()
     showReverse(selected and selected.reverse)
     showRespawn(auto)
     showHuman(human)
+    activity.show()
     pickMode.Text=topPick and "Top of part" or "Surface"
     speedLabel.Text="Speed   "..tweenSpeed.." studs/s"
     speedLabel.TextColor3=tweenOn and white or subtle
     active(pickMode,topPick)
-    play.Text=pending and "Cancel" or current and "Pause" or paused and (paused.failed and "Retry" or "Resume") or "Start"
+    local switchRoute=current and selected and selected.enabled and current.item~=selected
+    play.Text=pending and "Cancel" or switchRoute and "Switch" or current and "Pause"
+        or paused and (paused.failed and "Retry" or "Resume") or "Start"
     record.Text=recording and "Save walk" or "Record"
     active(record,recording~=nil)
     picker.Text=picking and "Cancel pick" or "Pick target"
@@ -1719,16 +1853,18 @@ refresh=function()
 end
 redraw=function()
     rows:ClearAllChildren()
-    local editor=selected~=nil
+    local editor=selected~=nil and editOpen
+    manage.Visible=selected~=nil
+    manage.Text=editor and "Done" or "Edit"
+    active(manage,editor)
     for _,o in ipairs({entry,rename,earlier,later,duplicate,remove}) do o.Visible=editor end
-    empty.Visible=not editor
-    local y=editor and 140 or 49
-    quickRow.Position=UDim2.fromOffset(2,y)
-    y=y+48
-    reverseRow.Visible=editor and selected.steps~=nil
-    if reverseRow.Visible then reverseRow.Position=UDim2.fromOffset(2,y) y=y+48 end
-    count.Position=UDim2.fromOffset(6,y)
-    y=y+32
+    empty.Visible=selected==nil
+    local y=editor and 181 or 92
+    local bottom=y+#list*43+4
+    quickRow.Position=UDim2.fromOffset(2,bottom)
+    bottom=bottom+48
+    reverseRow.Visible=selected~=nil and selected.steps~=nil
+    if reverseRow.Visible then reverseRow.Position=UDim2.fromOffset(2,bottom) bottom=bottom+48 end
     rows.Position=UDim2.fromOffset(0,y)
     entry.Text=selected and selected.name or ""
     for n,item in ipairs(list) do
@@ -1755,7 +1891,7 @@ redraw=function()
         toggle.TextColor3=item.enabled and sky or subtle
     end
     rows.Size=dim(1,-3,0,#list*43)
-    body.CanvasSize=UDim2.fromOffset(0,y+10+#list*43)
+    body.CanvasSize=UDim2.fromOffset(0,bottom+(empty.Visible and 60 or 4))
     refresh()
 end
 
