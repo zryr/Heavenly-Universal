@@ -543,6 +543,8 @@ local function trial(fps,layout,backward,offset,approach)
     -- A solid billboard across the direct line on the approach or exit.
     local function wall(x,z) return layout.wall and math.abs(x+7)<.85 and math.abs(z)<11 end
     workspace.Raycast=function(self,p,d)
+        -- Distant pads outside the loaded region have no collision yet.
+        if layout.stream and p.X>root.Position.X+layout.stream and p.X<34 then return nil end
         if layout.wall then
             local n=math.max(1,math.ceil(flat(d).Magnitude/.5))
             for i=0,n do
@@ -607,6 +609,17 @@ local layouts={
     {{5,6,2,0},{13,-3,2,0},{21,6,2,0},{29,-3,2,0},
         {9,-13,1.5,4},{23,15,1.5,6},{30,-14,1.2,3}}
 }
+-- Test incremental planning with a visible target and incomplete middle.
+local streamed=0
+for _,fps in ipairs({20,30,45,60,90,120}) do
+    for _,offset in ipairs({0,-5,5}) do
+        local map={stream=24,{5,3,2,0},{13,-3,2,0},{21,3,2,0},{29,-3,2,0}}
+        if trial(fps,map,false,offset) then streamed=streamed+1
+        else print("STREAM MISS",fps,offset,jumps,status.Text,root.Position.X,root.Position.Z) end
+    end
+end
+print("STREAM RESULTS",streamed,18)
+assert(streamed==18,"visible pad wasn't used")
 -- Four offset pads with a long diagonal between the middle two.
 -- The near-side start is also tested independently of spawn navigation.
 local diagonal=0
