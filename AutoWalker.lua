@@ -111,7 +111,12 @@ castParams.RespectCanCollide=true
 local function cast(origin,delta)
     if castChar~=player.Character then
         castChar=player.Character
-        castParams.FilterDescendantsInstances=castChar and {castChar} or {}
+        -- Players passing over the pads are not new platforms or ceilings.
+        local exclude={}
+        for _,other in ipairs(Players:GetPlayers()) do
+            if other.Character then table.insert(exclude,other.Character) end
+        end
+        castParams.FilterDescendantsInstances=exclude
     end
     return workspace:Raycast(origin,delta,castParams)
 end
@@ -151,7 +156,7 @@ outline(panel,.62)
 local tint=make("Frame",panel,{BackgroundColor3=rgb(255,255,255),BorderSizePixel=0,
     Size=dim(1,0,1,0),BackgroundTransparency=.14})
 round(tint)
-make("UIGradient",tint,{Rotation=66,Color=ColorSequence.new(rgb(24,50,75),rgb(12,18,30))})
+make("UIGradient",tint,{Rotation=66,Color=ColorSequence.new(rgb(24,57,87),rgb(10,19,34))})
 local function label(parent, text, x,y,w,h)
     return make("TextLabel",parent,{Text=text,BackgroundTransparency=1,TextColor3=white,
         TextSize=14,Font=Enum.Font.GothamMedium,TextXAlignment=Enum.TextXAlignment.Left,
@@ -211,15 +216,18 @@ header.Font=Enum.Font.GothamBold
 local subtitle=label(panel,"A U T O   W A L K E R",46,28,-150,15)
 subtitle.TextSize=9
 subtitle.TextColor3=sky
-subtitle.Size=dim(.61,-47,0,15)
 header.Active = true
-local status=label(panel,"Ready to walk",14,46,-28,32)
+local activity={drift=0,hop=0}
+activity.strip=round(make("Frame",panel,{BackgroundColor3=rgb(10,25,43),BorderSizePixel=0,
+    Size=dim(1,-20,0,37),Position=UDim2.fromOffset(10,47),BackgroundTransparency=.2}))
+activity.lamp=round(make("Frame",activity.strip,{BackgroundColor3=sky,BorderSizePixel=0,
+    Size=UDim2.fromOffset(7,7),Position=UDim2.fromOffset(9,14)}))
+local status=label(activity.strip,"Ready to walk",23,0,-29,34)
 status.TextColor3=subtle
 status.TextWrapped = true
-status.TextSize = 13
+status.TextSize = 12
 local rail=round(make("Frame",panel,{BackgroundColor3=muted,Position=UDim2.fromOffset(10,82),Size=dim(1,-20,0,3)}))
 local fill=round(make("Frame",rail,{BackgroundColor3=sky,Size=dim(0,0,1,0)}))
-local activity={drift=0,hop=0}
 function activity.show()
     if disposed then return end
     subtitle.Text=human and ("HUMAN  ·  Drift "..activity.drift.."   Hop "..activity.hop) or "A U T O   W A L K E R"
@@ -235,7 +243,11 @@ local function say(s)
     status.Text=s
     local waiting=pending or s:find("Retry") or s:find("Waiting")
     local color=waiting and rgb(255,213,142) or s:match("^Arrived") and rgb(135,232,205) or sky
-    emblem.BackgroundColor3=color
+    if activity.color~=color then
+        activity.color=color
+        animate(activity.lamp,{BackgroundColor3=color})
+        animate(emblem,{BackgroundColor3=color,Rotation=waiting and 90 or 45},.22)
+    end
     fill.BackgroundColor3=color
     status.TextColor3=waiting and color or white
     local done,total=s:match("(%d+)/(%d+)$")
@@ -288,17 +300,30 @@ for i,page in ipairs({body,prefs,recovery}) do
     tab.TextColor3=i==1 and sky or subtle
     tab.BackgroundColor3=i==1 and selectedBg or muted
 end
-local top = make("Frame",panel,{Position=dim(.61,0,0,5),Size=dim(.38,0,0,40),BackgroundTransparency=1})
+local top = make("Frame",panel,{Position=dim(1,-132,0,5),Size=dim(0,126,0,40),BackgroundTransparency=1})
+header.Size=dim(1,-179,0,27)
+subtitle.Size=dim(1,-179,0,15)
 local fold
-fold = button(top,"–",0,0,.4,function()
+fold = button(top,"–",0,0,.34,function()
     folded = not folded
     controls.Visible = not folded
     fold.Text = folded and "+" or "–"
     resize(nil,nil,true)
 end)
-local halt = button(top,"Stop",.4,0,.6,function() stop("Stopped") end)
-halt.BackgroundColor3=selectedBg
-halt.TextColor3=rgb(188,228,255)
+-- One persistent hit target, even while folded, paused or waiting for spawn.
+local play=button(top,"Start",.34,0,.66,function()
+    if pending or current or paused or picking or recording then stop("Stopped")
+    else start(selected) end
+end)
+play.Font=Enum.Font.GothamBold
+play.AutoButtonColor=false
+active(play,true)
+activity.flash=round(make("Frame",play,{Size=UDim2.fromOffset(4,14),Position=UDim2.fromOffset(7,12),
+    BackgroundColor3=ink,BorderSizePixel=0,BackgroundTransparency=1}))
+play.Activated:Connect(function()
+    activity.flash.BackgroundTransparency=.24
+    animate(activity.flash,{BackgroundTransparency=1},.36)
+end)
 listen(gui:GetPropertyChangedSignal("AbsoluteSize"),function() resize() end)
 resize()
 header.InputBegan:Connect(function(i)
@@ -455,7 +480,7 @@ end
 local function launchTolerance(run)
     return math.clamp(run.h.WalkSpeed*(run.frameTime or 1/45)*.55,.16,.44)
 end
-local function steer(run,pos,jump,check,precise,climb,style,takeoff,turn)
+local function steer(run,pos,jump,check,precise,climb,style,takeoff,turn,runup)
     if not valid(run) then return false,"Cancelled" end
     local root,h=run.root,run.h
     local startTime,progress,best=os.clock(),os.clock(),math.huge
@@ -475,6 +500,7 @@ local function steer(run,pos,jump,check,precise,climb,style,takeoff,turn)
         -- Launch on the nearest frame instead of reversing after crossing the lip.
         local tolerance=takeoff and launchTolerance(run)
             or precise and .42 or 1.3
+        if runup then tolerance=math.min(.18,tolerance) end
         local height=pos.Y-root.Position.Y
         if style and human and not jump then
             local moved=flat(root.Position-style.start)
@@ -507,6 +533,10 @@ local function steer(run,pos,jump,check,precise,climb,style,takeoff,turn)
             -- Brake over the last fraction of a stud to avoid oscillation at low FPS.
             local limit=math.max(.5,h.WalkSpeed*(run.frameTime or 1/45))
             local throttle=math.min(1,distance/limit)
+            if runup and distance>tolerance and distance<limit*1.5 then
+                -- Reserve a fraction of a stud for the final grounded frame.
+                throttle=math.clamp((distance-.07)/math.max(.04,h.WalkSpeed*(run.frameTime or 1/60)),0,1)
+            end
             if turn then
                 -- Bleed sideways momentum before turning on a small platform.
                 throttle=math.min(throttle,math.sqrt(2*105*distance)/math.max(1,h.WalkSpeed))
@@ -700,7 +730,7 @@ local function islandRoute(run,origin,goal,edge,reach)
     end
     -- Coarse grid pairs miss diagonal corners. Refine along the world axes
     -- and the gap direction, retaining ground on all sides of each contact.
-    local function refine(p,target,margin)
+    local function refine(p,target,margin,precise)
         local x,z=Vector3.new(1,0,0),Vector3.new(0,0,1)
         local function inside(q)
             local v=support(q)
@@ -710,7 +740,7 @@ local function islandRoute(run,origin,goal,edge,reach)
         local axis=flat(target-p).Unit
         local at=inside(p) or inside(p-axis*(margin+.12))
         if not at then return end
-        for _,step in ipairs({1,.5,.25,.125,.0625}) do
+        for _,step in ipairs(precise and {1,.5,.25,.125,.0625,.03125,.015625} or {1,.5,.25,.125,.0625}) do
             for _,dir in ipairs({x,z,axis}) do
                 local d=flat(target-at):Dot(dir)
                 if math.abs(d)>step*.5 then
@@ -724,20 +754,31 @@ local function islandRoute(run,origin,goal,edge,reach)
     start.cost=0
     start.at=origin
     local limit=reach+3.8
+    local frontier
     for _=1,math.min(#groups,30) do
         local src
         for _,g in ipairs(groups) do
             if g.cost and not g.done and (not src or g.cost<src.cost) then src=g end
         end
-        if not src then return end
-        if src==finish.group then
+        -- Keep a verified prefix if the far end of the crossing is still
+        -- unresolved. Only use it after the other full-route searches fail.
+        local partial=not src
+        if partial then
+            if not frontier or run.item.steps then return end
+            src=frontier
+        end
+        if partial or src==finish.group then
             local chain={}
             while src.prev do table.insert(chain,1,src) src=src.prev end
             local plan={}
             for _,g in ipairs(chain) do
                 local p=g.prev.at
                 local dir=flat(g.at-g.lip).Unit
-                if flat(g.at-g.lip).Magnitude>reach*.76 then
+                if g.running then
+                    local back=support(g.lip-dir*2.6)
+                    if not back or not approach(plan,g.prev,p,back,false) then return end
+                    p=back
+                elseif flat(g.at-g.lip).Magnitude>reach*.76 then
                     -- Turn before the edge so that forward speed carries across.
                     for _,d in ipairs({2.6,2,1.4}) do
                         local back=support(g.lip-dir*d)
@@ -750,7 +791,12 @@ local function islandRoute(run,origin,goal,edge,reach)
                     end
                 end
                 if not approach(plan,g.prev,p,g.lip,true) then return end
+                if g.running then plan[#plan].runup=true end
                 table.insert(plan,{p=g.at,jump=true})
+            end
+            if partial then
+                run.prefix=plan
+                return
             end
             if not approach(plan,finish.group,finish.group.at,goal,false) then return end
             return plan
@@ -777,7 +823,7 @@ local function islandRoute(run,origin,goal,edge,reach)
         for dest,pool in pairs(pairsByGroup) do
             table.sort(pool,function(a,b) return a.score<b.score end)
             local accepted=0
-            local function consider(lip,land,narrow)
+            local function consider(lip,land,narrow,running)
                 if not lip or not land then return end
                 local gap=flat(land-lip).Magnitude
                 local cost=src.cost+(lip-src.at).Magnitude+gap*1.5+4
@@ -786,7 +832,17 @@ local function islandRoute(run,origin,goal,edge,reach)
                 if narrow then
                     if cast(lip+up*.1,up*4.6) or cast(land+up*.1,up*4.6) then return end
                 elseif not room(lip,dir) or not room(land,dir) then return end
-                if edge(lip,land)=="jump" then
+                if edge(lip,land,running)=="jump" then
+                    if running then
+                        -- Reach is measured to supported contact. Aim farther onto
+                        -- the pad so steering does not brake over empty space.
+                        local back=support(lip-dir*2.6)
+                        local inside=support(land+dir*1.45)
+                        if not back or not inside or not walkable(back,lip)
+                            or not walkable(land,inside) or cast(inside+up*.1,up*4.6) then return end
+                        land=inside
+                    end
+                    dest.running=running
                     dest.prev,dest.at,dest.lip,dest.cost=src,land,lip,cost
                     accepted=accepted+1
                 end
@@ -814,6 +870,31 @@ local function islandRoute(run,origin,goal,edge,reach)
                     end
                 end
             end
+            -- Only use a running corner jump if ordinary insets leave no link.
+            if not dest.cost then
+                for i=1,math.min(4,#pool) do
+                    if not alive(180) then return end
+                    local a,b=pool[i].a,pool[i].b
+                    if flat(b-a).Magnitude>1 and math.abs(a.Y-b.Y)<1.25 then
+                        local lip=refine(a,b,.12,true)
+                        local land=lip and refine(b,lip,.12,true)
+                        if land then
+                            local gap=flat(land-lip).Magnitude
+                            if flat(land-goal).Magnitude<flat(lip-goal).Magnitude then
+                                if not src.gap or gap<src.gap then src.gap=gap end
+                            end
+                            consider(lip,land,true,true)
+                            if accepted>0 then break end
+                        end
+                    end
+                end
+            end
+        end
+        if src==start then run.closestGap=src.gap end
+        if src.prev and src.gap and src.gap<reach*1.25 and math.abs(src.at.Y-goal.Y)<3
+            and flat(src.at-goal).Magnitude+4<length
+            and (not frontier or flat(src.at-goal).Magnitude<flat(frontier.at-goal).Magnitude) then
+            frontier=src
         end
     end
 end
@@ -826,12 +907,12 @@ local function parkourPath(run,origin,goal)
     local speed=h.WalkSpeed
     if speed<=0 or v<1 then return end
     local reach=math.clamp(2*v/g*speed*.92,2,15)
-    local function edge(a,b)
+    local function edge(a,b,running)
         local dy=b.Y-a.Y
         local d=flat(b-a).Magnitude
         if dy>rise or dy< -12 or d<.5 then return end
         local t=(v+math.sqrt(math.max(0,v*v-2*g*dy)))/g
-        if d>speed*t*.95 then return end
+        if d>speed*t*(running and .994 or .95) then return end
         local leap=needsJump(a,b)
         local function clear(p,q)
             return not cast(p+up*.65,q-p) and not cast(p+up*4.4,q-p)
@@ -957,15 +1038,22 @@ end
 local function traverse(run,target,goal)
     say("Finding platforms  ·  "..run.label)
     run.islandCount=nil
+    run.closestGap=nil
     run.parkourIssue=nil
-    local steps=parkourPath(run,feet(run.root),goal)
+    run.prefix=nil
+    local steps=parkourPath(run,feet(run.root),goal) or run.prefix
+    run.prefix=nil
     if not steps or not valid(run) then
         local distance=flat(goal-feet(run.root)).Magnitude
         if distance>155 then
             run.parkourIssue="Approach blocked · "..math.ceil(distance).." studs left"
         elseif run.islandCount then
             local v,g=motion(run.h)
-            run.parkourIssue=string.format("%d surfaces · jump ~%.1f studs",run.islandCount,2*v/g*run.h.WalkSpeed)
+            if run.closestGap then
+                run.parkourIssue=string.format("Gap %.1f · reach ~%.1f",run.closestGap,2*v/g*run.h.WalkSpeed)
+            else
+                run.parkourIssue=string.format("%d surfaces · jump ~%.1f studs",run.islandCount,2*v/g*run.h.WalkSpeed)
+            end
         elseif not run.item.steps and valid(run) then
             run.parkourIssue=string.format("No route · %.0f studs · height %+.0f",distance,goal.Y-feet(run.root).Y)
         end
@@ -978,7 +1066,7 @@ local function traverse(run,target,goal)
     for i,step in ipairs(steps) do
         say((step.jump and "Jump" or step.takeoff and "Approach" or "Walk").."  ·  "..i.."/"..#steps)
         local ok,why=steer(run,step.p,step.jump,changed,true,false,nil,step.takeoff,
-            not step.jump and steps[i+1] and steps[i+1].takeoff)
+            not step.jump and steps[i+1] and steps[i+1].takeoff,step.runup)
         if not ok then
             run.parkourIssue=(why or "Blocked").." at "..i.."/"..#steps
             return false
@@ -1614,15 +1702,12 @@ updateMarker=function()
     if point then mark(point) elseif marker then marker:Destroy() marker=nil end
 end
 
-local play=button(controls,"Start",0,0,.33,function()
-    if pending then stop("Start cancelled")
-    elseif current and current.item~=selected and selected and selected.enabled then start(selected)
+local pauseButton=button(controls,"Pause",0,0,.33,function()
+    if current and current.item~=selected and selected and selected.enabled then start(selected)
     elseif current then pause()
-    elseif paused then start(paused.item,paused)
-    else start(selected) end
+    elseif paused then start(paused.item,paused) end
 end)
-active(play,true)
-button(controls,"Next",.33,0,.33,function()
+activity.nextButton=button(controls,"Next",.33,0,.33,function()
     local nextMode=mode=="Random" and mode or "In order"
     start(choose(list,nextMode,selected,current and current.item or selected,math.random))
 end)
@@ -1830,9 +1915,22 @@ refresh=function()
     speedLabel.TextColor3=tweenOn and white or subtle
     active(pickMode,topPick)
     local switchRoute=current and selected and selected.enabled and current.item~=selected
-    play.Text=pending and "Cancel" or switchRoute and "Switch" or current and "Pause"
-        or paused and (paused.failed and "Retry" or "Resume") or "Start"
-    record.Text=recording and "Save walk" or "Record"
+    local busy=current or paused or pending or recording or picking
+    local action=(recording or picking) and "Cancel" or busy and "Stop" or "Start"
+    if play.Text~=action then
+        play.Text=action
+        animate(play,{BackgroundColor3=busy and rgb(255,182,166) or accent,TextColor3=ink},.18)
+    end
+    local canPause=current~=nil or paused~=nil
+    pauseButton.Visible=canPause
+    pauseButton.Text=switchRoute and "Switch" or paused and (paused.failed and "Retry" or "Resume") or "Pause"
+    active(pauseButton,paused~=nil or switchRoute)
+    activity.nextButton.Text=canPause and "Next" or "Next route"
+    activity.nextButton.Position=dim(canPause and .33 or 0,2,0,0)
+    activity.nextButton.Size=dim(canPause and .33 or .5,-4,0,38)
+    record.Position=dim(canPause and .66 or .5,2,0,0)
+    record.Size=dim(canPause and .34 or .5,-4,0,38)
+    record.Text=recording and "Save walk" or canPause and "Record" or "Record walk"
     active(record,recording~=nil)
     picker.Text=picking and "Cancel pick" or "Pick target"
     active(picker,picking)
@@ -1953,7 +2051,7 @@ listen(Run.Heartbeat,function(dt)
         if current and not valid(current) then spawnState.interrupt(current) end
         if pending then spawnState.advance(pending) end
     end
-    if preview>=.2 then preview=0 updateMarker() end
+    if preview>=.2 then preview=0 castChar=nil updateMarker() end
 end)
 cleanup=function()
     if disposed then return end
