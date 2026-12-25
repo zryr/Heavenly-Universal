@@ -93,7 +93,7 @@ function pf:CreatePath()
  function p:GetWaypoints() return self.pts end
  return p
 end
-local services={Players={LocalPlayer=pl},RunService=rs,UserInputService=input,PathfindingService=pf}
+local services={Players={LocalPlayer=pl,GetPlayers=function() return {pl} end},RunService=rs,UserInputService=input,PathfindingService=pf}
 game={GetService=function(_,name) return services[name] end}
 local function ground(x,z) return 0 end
 workspace={Gravity=196.2}
@@ -529,6 +529,7 @@ local function trial(fps,layout,backward,offset,approach)
     local dt=1/fps
     local dy,velocity,airborne=0,Vector3.zero,false
     local from,to=Vector3.new(-16,0,-3+offset),Vector3.new(49,0,-offset)
+    if layout.padStart then from=Vector3.new(5,0,-4) end
     if approach then from=Vector3.new(-152,approach=="raised" and 6 or 0,offset*2) end
     if backward then from,to=to,from end
     local function surface(x,z)
@@ -606,6 +607,24 @@ local layouts={
     {{5,6,2,0},{13,-3,2,0},{21,6,2,0},{29,-3,2,0},
         {9,-13,1.5,4},{23,15,1.5,6},{30,-14,1.2,3}}
 }
+-- Four offset pads with a long diagonal between the middle two.
+-- The near-side start is also tested independently of spawn navigation.
+local diagonal=0
+for _,x in ipairs({21,21.35,21.5}) do
+    local map={{5,-4,2,0},{11,3,2,0},{x,-5,2,0},{28,2,2,0}}
+    for _,fps in ipairs({20,30,45,60,90,120}) do
+        for _,offset in ipairs({0,7,-7}) do
+            map.padStart=false
+            if trial(fps,map,false,offset) then diagonal=diagonal+1
+            else print("DIAG MISS",x,fps,offset,jumps,status.Text,root.Position.X,root.Position.Z) end
+            map.padStart=true
+            if trial(fps,map,false,offset) then diagonal=diagonal+1
+            else print("PAD MISS",x,fps,offset,jumps,status.Text,root.Position.X,root.Position.Z) end
+        end
+    end
+end
+print("CORNER RESULTS",diagonal,108)
+assert(diagonal==108,"diagonal middle gap failed")
 local passed,total=0,0
 for i,map in ipairs(layouts) do
     for _,fps in ipairs({20,30,45,60,90,120}) do
@@ -780,6 +799,18 @@ local function suite()
     local b={name="Alternate",pos=Vector3.new(0,0,28)}
     add(a) add(b)
     selected=a
+    check(play.Text=="Start" and not pauseButton.Visible,"one idle Start control")
+    play.Activated:Fire() tick(3)
+    check(play.Text=="Stop" and pauseButton.Visible,"same control stops running route")
+    pauseButton.Activated:Fire()
+    check(paused and pauseButton.Text=="Resume" and play.Text=="Stop","pause keeps Stop available")
+    pauseButton.Activated:Fire()
+    fold.Activated:Fire()
+    check(current and play.Parent==top and play.Text=="Stop","Stop remains in folded header")
+    play.Activated:Fire() tick(5)
+    check(not current and not paused and play.Text=="Start","folded Stop resets action")
+    fold.Activated:Fire()
+    root.Position=up*3 pf.computes=0
     tabs[3].button.Activated:Fire()
     check(recovery.Visible and not prefs.Visible and not body.Visible,"dedicated respawn tab")
     local function inputDelay(text)
@@ -803,7 +834,7 @@ local function suite()
     pl.Character=nil
     play.Activated:Fire()
     tick(650)
-    check(pending and not current and play.Text=="Cancel" and pf.computes==0,"Start waits beyond 25 seconds")
+    check(pending and not current and play.Text=="Stop" and pf.computes==0,"Start waits beyond 25 seconds")
     pl.Character=char
     root.Parent=nil
     pl.CharacterAdded:Fire(char)
@@ -847,7 +878,7 @@ local function suite()
     pl.Character=nil
     start(b)
     tick(4)
-    halt.Activated:Fire()
+    play.Activated:Fire()
     pl.Character=char
     pl.CharacterAdded:Fire(char) tick(80)
     check(not current and not pending and pf.computes==2,"Stop overrides idle autoplay during spawn")
