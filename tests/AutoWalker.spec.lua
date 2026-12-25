@@ -51,7 +51,7 @@ Color3={fromRGB=function(r,g,b) return r end}
 Enum=setmetatable({RenderPriority={Input={Value=100}}},{__index=function(t,k) return setmetatable({},{__index=function(_,v) return v end}) end})
 RaycastParams={new=function() return {} end}
 local function obj()
- local o={AbsoluteSize={X=640,Y=480},InputBegan=signal(),InputEnded=signal(),InputChanged=signal(),Destroying=signal(),Activated=signal(),Event=signal()}
+ local o={AbsoluteSize={X=640,Y=480},InputBegan=signal(),InputEnded=signal(),InputChanged=signal(),Destroying=signal(),FocusLost=signal(),Activated=signal(),Event=signal()}
  function o:FindFirstChild() end
  function o:GetPropertyChangedSignal() return signal() end
  function o:ClearAllChildren() end
@@ -219,8 +219,9 @@ hum.dir=Vector3.new(1,0,0) tick(20) hum.dir=Vector3.zero tick(14)
 hum.dir=Vector3.new(0,0,1) tick(12) hum.dir=Vector3.zero finishRecord()
 local found=false for _,s in ipairs(selected.steps) do if s.wait and s.wait>.4 then found=true end end check(#selected.steps>=3 and found,"record turn and wait")
 start(selected) tick(150) check(status.Text:match("Arrived"),"replay saved walk")
-start(a) tick(3) pl.CharacterRemoving:Fire() tick(6)
-check(not current and not pending,"death cancels active run")
+start(a) tick(3) pl.CharacterRemoving:Fire(char) tick(6)
+check(not current and pending and pending.item==a,"death retains active route")
+pl.CharacterAdded:Fire(char)
 local function reset()
     stop("reset")
     hum.Sit=false hum.SeatPart=nil hum.attempts=0 hum.reject=0 hum.FloorMaterial='Grass'
@@ -510,6 +511,7 @@ courseTest()
 -- Use a real second horizontal axis, gravity, limited acceleration and no navmesh.
 execute("Island crossings",[====[
 local function islands()
+local ray=workspace.Raycast
 local function trial(fps,layout,backward,offset)
     stop("reset")
     list={}
@@ -524,6 +526,20 @@ local function trial(fps,layout,backward,offset)
         for _,pad in ipairs(layout) do
             if math.abs(x-pad[1])<=pad[3] and math.abs(z-pad[2])<=pad[3] then return pad[4] end
         end
+    end
+    -- A solid billboard across the direct line on the approach or exit.
+    local function wall(x,z) return layout.wall and math.abs(x+7)<.85 and math.abs(z)<11 end
+    workspace.Raycast=function(self,p,d)
+        if layout.wall then
+            local n=math.max(1,math.ceil(flat(d).Magnitude/.5))
+            for i=0,n do
+                local q=p+d*(i/n)
+                if wall(q.X,q.Z) and q.Y>=0 and q.Y<=12 then
+                    return {Position=q,Normal=Vector3.new(1,0,0)}
+                end
+            end
+        end
+        return ray(self,p,d)
     end
     ground=surface
     root.Position=from+up*3
@@ -547,6 +563,7 @@ local function trial(fps,layout,backward,offset)
         local p=root.Position+velocity*dt
         local y=p.Y-3+dy*dt-98.1*dt*dt
         dy=dy-196.2*dt
+        if wall(p.X,p.Z) then return false end
         local floor=surface(p.X,p.Z)
         if floor and floor<=root.Position.Y-3+.05 and y<=floor and dy<=0 then
             y=floor dy=0 airborne=false
@@ -565,6 +582,13 @@ local layouts={
     {{7,11,2.7,0},{17,14,2.6,0},{27,11,2.7,0}},
     -- Four useful pads, a separate sign and two isolated obstacles.
     {{5,6,2,0},{13,0,2,0},{21,6,2,0},{29,0,2,0},
+        {9,-13,1.5,4},{23,15,1.5,6},{30,-14,1.2,3}},
+    -- Diagonal corner jumps, wider gaps and a blocked straight approach.
+    {{5,6,2,0},{13,-3,2,0},{21,6,2,0},{29,-3,2,0}},
+    {{7,6,2,0},{18,6,2,0},{28,3,2,0}},
+    {wall=true,{5,6,2,0},{13,0,2,0},{21,6,2,0},{29,0,2,0}},
+    -- Four staggered pads with three separate high surfaces nearby.
+    {{5,6,2,0},{13,-3,2,0},{21,6,2,0},{29,-3,2,0},
         {9,-13,1.5,4},{23,15,1.5,6},{30,-14,1.2,3}}
 }
 local passed,total=0,0
@@ -694,6 +718,134 @@ local function suite()
  delay=0 options.delayMax=0
  check(respawnDelay()==0,"equal endpoints give a fixed delay")
  cleanup()
+end
+suite()
+]====])
+execute("Respawn and delay controls",[====[
+local function suite()
+    local function check(test,label)
+        assert(test,label.." / "..status.Text)
+        print("OK",label)
+    end
+    local a={name="Crossing",pos=Vector3.new(48,0,0)}
+    local b={name="Alternate",pos=Vector3.new(0,0,28)}
+    add(a) add(b)
+    selected=a
+    tabs[3].button.Activated:Fire()
+    check(recovery.Visible and not prefs.Visible and not body.Visible,"dedicated respawn tab")
+    local function inputDelay(text)
+        delayUI.field.Text=text
+        delayUI.field.FocusLost:Fire()
+    end
+    inputDelay(" 20S - 2m ")
+    check(delay==20 and options.delayMax==120 and delayUI.field.Text=="20s-2m","mixed time units")
+    inputDelay("3m–1H")
+    check(delay==180 and options.delayMax==3600,"minutes to hours with a long dash")
+    for _,bad in ipairs({"-5","3m-2s","1s-","3---4","1.5h","5s5m","20days","h","","999999999999h"}) do
+        inputDelay(bad)
+        assert(delay==180 and options.delayMax==3600 and delayUI.field.Text=="3m-1h")
+    end
+    check(delayUI.help.Text:match("shorter"),"invalid intervals preserve previous setting")
+    inputDelay("2")
+    check(delay==2 and respawnDelay()==2,"bare seconds and fixed delay")
+    delayUI.row.Activated:Fire()
+    check(respawnDelay()==0 and delayUI.field.Text=="2","checkbox bypasses delay and keeps value")
+    delayUI.row.Activated:Fire()
+    pl.Character=nil
+    play.Activated:Fire()
+    tick(650)
+    check(pending and not current and play.Text=="Cancel" and pf.computes==0,"Start waits beyond 25 seconds")
+    pl.Character=char
+    root.Parent=nil
+    pl.CharacterAdded:Fire(char)
+    tick(8)
+    check(pending and pending.item==a and not current,"wait for root after CharacterAdded")
+    root.Parent=char
+    hum.Health=0
+    tick(4)
+    check(pending and not current,"dead humanoid is not ready")
+    hum.Health=100
+    air=5
+    tick(3)
+    check(pending and not current,"wait for landing")
+    tick(8)
+    check(current and current.item==a and pf.computes==1,"manual Start begins immediately when ready")
+    hum.Health=0
+    tick(2)
+    local ticket=pending
+    check(ticket and ticket.delay==2 and ticket.item==a and not current,"active death retains route without idle autoplay")
+    pl.CharacterRemoving:Fire(char)
+    pl.Character=nil
+    tick(620)
+    check(pending==ticket and not ticket.readyAt,"load time does not use the delay")
+    pl.Character=char
+    hum.Health=100
+    hum.dir=Vector3.zero
+    root.Position=Vector3.new(0,3,0)
+    pl.CharacterAdded:Fire(char)
+    tick(18)
+    pl.CharacterAdded:Fire(char)
+    tick(18)
+    check(pending==ticket and pf.computes==1,"duplicate character event preserves countdown")
+    hum.Health=0 tick(5)
+    hum.Health=100 tick(28)
+    check(pending==ticket and not current,"second death restarts countdown")
+    tick(25)
+    check(current and current.item==a and pf.computes==2,"one worker restarts the same route")
+    tick(80)
+    check(status.Text:match("Arrived") and not pending,"restart reaches destination")
+    auto=true
+    pl.Character=nil
+    start(b)
+    tick(4)
+    halt.Activated:Fire()
+    pl.Character=char
+    pl.CharacterAdded:Fire(char) tick(80)
+    check(not current and not pending and pf.computes==2,"Stop overrides idle autoplay during spawn")
+    auto=false
+    pl.Character=nil
+    start(a)
+    start(b)
+    check(pending.item==b,"new Start supersedes pending route")
+    b.enabled=false
+    tick(2)
+    check(not pending and not current,"disabled pending route cancelled")
+    pl.Character=char
+    pl.CharacterAdded:Fire(char)
+    b.enabled=true
+    delayUI.row.Activated:Fire()
+    start(b) tick(1)
+    pl.CharacterRemoving:Fire(char)
+    tick(4)
+    check(pending and pending.delay==0 and not current,"ignore old live rig during removal")
+    pl.CharacterAdded:Fire(char)
+    tick(3)
+    check(current and current.item==b,"unchecked delay restarts immediately")
+    stop("Stopped")
+    root.Position=Vector3.new(0,3,0)
+    local rec={steps={{pos=Vector3.new(6,0,0)},{pos=Vector3.new(35,0,0)}}}
+    add(rec) start(rec) tick(17)
+    check(current and current.index==2,"recording reached second step")
+    hum.Health=0 tick(4)
+    root.Position=Vector3.new(0,3,0)
+    hum.Health=100 tick(2)
+    check(current and current.item==rec and current.index==1,"recording restarts from its first ground point")
+    stop("Stopped")
+    root.Position=up*3
+    ground=function(x,z) if x<1 or x>4 then return 0 end end
+    local crossing={steps={{pos=Vector3.zero},{pos=Vector3.new(6,0,0),from=Vector3.zero,jump=true}}}
+    pf.fail=true tweenOn=false
+    local before=pf.computes
+    add(crossing) start(crossing) tick(5)
+    check(current and current.index==2 and air>0,"recorded jump in progress")
+    hum.Health=0 tick(3)
+    hum.dir=Vector3.zero root.Position=up*3 hum.Health=100 air=0
+    tick(120)
+    check(pf.computes>before and tweenCount==0 and status.Text:match("Arrived"),
+        "rescan interrupted jump after death with tween off")
+    pl.Character=nil
+    start(a) cleanup() tick(3)
+    check(not pending and not current and #tasks==0,"cleanup cancels pending work")
 end
 suite()
 ]====])
