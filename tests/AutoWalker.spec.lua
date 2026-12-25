@@ -1,0 +1,505 @@
+-- From the repository root, run lua5.4 tests/AutoWalker.spec.lua
+-- Pure Lua mocks. No Roblox client, network requests or third-party dependencies.
+-- The first suite checks control flow. The second integrates simplified gravity
+-- and horizontal acceleration on five static courses at six frame rates.
+-- Both use a point avatar and synthetic ground. Test actual contact physics,
+-- moving platforms, input handling and rendering separately in Roblox Studio.
+local file=assert(io.open("AutoWalker.lua","r"))
+local walker=file:read("*a")
+file:close()
+local simulation=[====[
+ColorSequence={new=function(a,b) return {} end}
+local now, tasks=0,{}
+local os={clock=function() return now end}
+local function signal()
+ local ev={callbacks={}}
+ function ev:Connect(fn)
+   local token={fn=fn}
+   function token:Disconnect() self.fn=nil end
+   table.insert(self.callbacks,token)
+   return token
+ end
+ function ev:Fire(...) for _,v in ipairs(self.callbacks) do if v.fn then v.fn(...) end end end
+ function ev:Wait() coroutine.yield() end
+ return ev
+end
+task={wait=coroutine.yield,spawn=function(fn) table.insert(tasks,coroutine.create(fn)) end}
+task.delay=function(t,fn) task.spawn(function() local endat=now+t repeat coroutine.yield() until now>=endat fn() end) end
+local table=setmetatable({},{__index=table})
+local math=setmetatable({},{__index=math})
+table.find=function(t,v) for i,u in ipairs(t) do if u==v then return i end end end
+table.clone=function(t) local u={} for k,v in pairs(t) do u[k]=v end return u end
+math.clamp=function(v,a,b) return math.max(a,math.min(b,v)) end
+warn=print
+local vec={}
+Vector3={new=function(x,y,z) return setmetatable({X=x,Y=y,Z=z},vec) end}
+Vector3.zero=Vector3.new(0,0,0)
+function vec.__add(a,b) return Vector3.new(a.X+b.X,a.Y+b.Y,a.Z+b.Z) end
+function vec.__sub(a,b) return Vector3.new(a.X-b.X,a.Y-b.Y,a.Z-b.Z) end
+function vec.__mul(a,n) return Vector3.new(a.X*n,a.Y*n,a.Z*n) end
+function vec:Dot(b) return self.X*b.X+self.Y*b.Y+self.Z*b.Z end
+function vec.__index(a,k)
+ if k=='Magnitude' then return math.sqrt(a:Dot(a)) end
+ if k=='Unit' then return a*(1/a.Magnitude) end
+ return vec[k]
+end
+local function dim2(x,y,w,h) return {X={Offset=y},Y={Offset=h}} end
+UDim2={new=dim2,fromOffset=function(x,y) return dim2(0,x,0,y) end}
+UDim={new=dim2}
+Color3={fromRGB=function(r,g,b) return r end}
+Enum=setmetatable({RenderPriority={Input={Value=100}}},{__index=function(t,k) return setmetatable({},{__index=function(_,v) return v end}) end})
+RaycastParams={new=function() return {} end}
+local function obj()
+ local o={AbsoluteSize={X=640,Y=480},InputBegan=signal(),InputEnded=signal(),InputChanged=signal(),Destroying=signal(),Activated=signal(),Event=signal()}
+ function o:FindFirstChild() end
+ function o:GetPropertyChangedSignal() return signal() end
+ function o:ClearAllChildren() end
+ function o:Destroy() self.Destroying:Fire() end
+ return o
+end
+Instance={new=obj}
+local char={Parent={}}
+local root={Position=Vector3.new(0,3,0),Parent=char}
+local hum={Parent=char,Health=100,FloorMaterial='Grass',dir=Vector3.zero}
+function hum:Move(v) self.dir=v end
+function char:FindFirstChildOfClass() return hum end
+function char:FindFirstChild() return root end
+local pl={Character=char,CharacterAdded=signal(),CharacterRemoving=signal(),WaitForChild=obj}
+local rs={Heartbeat=signal(),BindToRenderStep=function(self,id,prio,fn) self.render=fn end,UnbindFromRenderStep=function(self) self.render=nil end}
+local input=obj()
+input.TouchTapInWorld=signal()
+input.GetFocusedTextBox=function() return nil end
+local pf={computes=0}
+function pf:CreatePath()
+ local p={Blocked=signal(),Destroy=function() end}
+ function p:ComputeAsync(a,b)
+   pf.computes=pf.computes+1
+   pf.current=self
+   coroutine.yield()
+   self.Status=pf.fail and "Fail" or "Success"
+   local start=Vector3.new(a.X,0,a.Z)
+   local count=math.max(1,math.ceil((start-b).Magnitude/4))
+   self.pts={}
+   for k=0,count do table.insert(self.pts,{Position=start+(b-start)*(k/count),Action='Walk'}) end
+   if pf.jump and self.pts[2] then self.pts[2].Action="Jump" end
+ end
+ function p:GetWaypoints() return self.pts end
+ return p
+end
+local services={Players={LocalPlayer=pl},RunService=rs,UserInputService=input,PathfindingService=pf}
+game={GetService=function(_,name) return services[name] end}
+local function ground(x,z) return 0 end
+workspace={Gravity=196.2}
+function workspace:Raycast(p,d)
+ if d.Y>=0 then return nil end
+ local a=p+d
+ local y=ground(a.X,a.Z)
+ if y and y>=a.Y and y<=p.Y then return {Position=Vector3.new(a.X,y,a.Z),Normal=Vector3.new(0,1,0)} end
+end
+function workspace:Blockcast(p,size,d) return self.blocked or self.ceiling and math.abs(d.X)>1 and p.Y<self.ceiling end
+function hum:GetState() return self.Sit and "Seated" or "Running" end
+function hum:ChangeState(s)
+ if s=="Jumping" then
+    self.attempts=(self.attempts or 0)+1
+    if self.reject and self.reject>0 then self.reject=self.reject-1 self.Jump=false
+    else self.SeatPart=nil self.Jump=true end
+ end
+end
+hum.WalkSpeed=16 hum.UseJumpPower=true hum.JumpPower=50
+local tweenCount=0
+CFrame={new=function(p) return p end}
+TweenInfo={new=function(t) return t end}
+services.TweenService={Create=function(self,r,t,props)
+ tweenCount=tweenCount+1
+ local tw={PlaybackState="Idle"}
+ function tw:Play()
+    self.PlaybackState="Playing"
+    local st,ts=r.Position,now
+    task.spawn(function()
+      while self.PlaybackState=="Playing" do
+       local f=math.min(1,(now-ts)/t)
+       r.Position=st+(props.CFrame-st)*f
+       if f==1 then self.PlaybackState="Completed" return end
+       coroutine.yield()
+      end
+    end)
+ end
+ function tw:Cancel() self.PlaybackState="Cancelled" end
+ function tw:Destroy() end
+ return tw
+end}
+local jumps,air=0,0
+local function tick(n)
+ for i=1,n do
+   now=now+.05
+   for k=#tasks,1,-1 do
+     local ok,msg=coroutine.resume(tasks[k])
+     assert(ok,msg)
+     if coroutine.status(tasks[k])=='dead' then table.remove(tasks,k) end
+   end
+   root.CFrame=root.Position
+   if rs.render then rs.render(.05) end
+   if hum.Jump then air=10 jumps=jumps+1 hum.Jump=false end
+   hum.FloorMaterial=air>0 and 'Air' or 'Grass'
+   air=math.max(0,air-1)
+   root.Position=root.Position+hum.dir*.8
+   if air==0 and hum.FloorMaterial=="Air" then
+      local y=ground(root.Position.X,root.Position.Z)
+      if y then root.Position=Vector3.new(root.Position.X,y+3,root.Position.Z) else root.Position=Vector3.new(root.Position.X,-50,root.Position.Z) end
+   end
+   root.CFrame=root.Position
+   rs.Heartbeat:Fire(.05)
+ end
+end
+
+]====]
+local function execute(name,suite)
+    local env=setmetatable({}, {__index=_G})
+    local chunk=assert(load(simulation.."\n"..walker.."\n"..suite,name,"t",env))
+    chunk()
+end
+execute("AutoWalker checks",[====[
+local function runTests()
+local function point(x,z) return {pos=Vector3.new(x,0,z or 0),enabled=true,name=tostring(x)} end
+local a,b,c=point(60),point(42,10),point(22)
+add(a) add(b) add(c)
+local function check(cond,msg) assert(cond,msg.." / "..status.Text) print("OK",msg) end
+check(choose({},'Random',a,nil,math.random)==nil,'empty')
+check(choose(list,'In order',a,c,math.random)==a,'wrap')
+c.enabled=false
+check(choose(list,'Random',b,b,math.random)==a,'random skip')
+check(choose(list,'Single',c,nil,math.random)==nil,'disabled')
+check(not detour(list,a,Vector3.new(30,0,0),a.pos,0,resolve,math.random),'0 percent')
+start(a) tick(120)
+check(not current and status.Text:match("Arrived") and pf.computes==1,'normal path')
+root.Position=Vector3.new(0,3,0)
+human,chance=true,100
+start(a) tick(38)
+check(current and current.via==b,'midway diversion')
+tick(100)
+check(not current and status.Text:match('Arrived') and pf.computes==4,'return once')
+human=false
+start(b) tick(5) pause() local x=root.Position tick(20)
+check(paused and root.Position.X==x.X,'pause')
+start(b,paused) tick(80)
+check(status.Text:match('Arrived'),'resume')
+start(a) tick(1) stop('abort') tick(10)
+check(not current and status.Text=='abort','cancel pending path')
+start(a) tick(4) pf.current.Blocked:Fire(20) tick(80)
+check(status.Text:match('Arrived'),'replan on block')
+start(b) tick(5) input.InputBegan:Fire({KeyCode='W'},false) tick(40)
+check(status.Text=='Manual control' and not current,'manual override')
+local countBefore=pf.computes
+parkour=false tweenOn=false pf.fail=true start(c.enabled and c or b) tick(65)
+check(paused and pf.computes==countBefore+2,'bounded retries')
+pf.fail=false parkour=true tweenOn=true
+auto=true delay=2
+spawned(char) tick(12) stop('cancel') tick(60)
+check(not pending and not current and status.Text=='cancel','cancel countdown')
+spawned(char) tick(60)
+check(pf.computes==countBefore+3,'one respawn')
+stop("done")
+local course={name="Jump",steps={{pos=feet(root)},{jump=true,from=feet(root),pos=feet(root)+Vector3.new(6,0,0)}},enabled=true}
+add(course) start(course) tick(70)
+check(jumps==1 and status.Text:match('Arrived'),'recorded leap')
+for i=1,20 do start(a) tick(1) stop('ok') end
+tick(20) check(#tasks==0,'20 cancellations')
+root.Position=Vector3.new(0,3,0)
+human,chance=true,100
+start(a) tick(38) b.enabled=false tick(140)
+check(status.Text:match("Arrived") and (feet(root)-a.pos).Magnitude<3,"disable mid-detour")
+b.enabled=true
+local far=point(250)
+check(not detour({a,far},a,Vector3.new(31,0,0),a.pos,100,resolve,math.random),"reject far detour")
+local rec={steps={{pos=feet(root)}},root=root,last=feet(root),began=now}
+recording=rec
+hum.dir=Vector3.new(1,0,0) tick(20) hum.dir=Vector3.zero tick(14)
+hum.dir=Vector3.new(0,0,1) tick(12) hum.dir=Vector3.zero finishRecord()
+local found=false for _,s in ipairs(selected.steps) do if s.wait and s.wait>.4 then found=true end end check(#selected.steps>=3 and found,"record turn and wait")
+start(selected) tick(150) check(status.Text:match("Arrived"),"replay saved walk")
+start(a) tick(3) pl.CharacterRemoving:Fire() tick(6)
+check(not current and not pending,"death cancels active run")
+local function reset()
+    stop("reset")
+    hum.Sit=false hum.SeatPart=nil hum.attempts=0 hum.reject=0 hum.FloorMaterial='Grass'
+    root.Position=Vector3.new(0,3,0)
+    root.CFrame=root.Position
+    ground=function() return 0 end
+    workspace.blocked=false workspace.ceiling=nil
+    air=0 pf.fail=false pf.jump=false parkour=true tweenOn=true autoStand=true
+    human=false
+    tick(3)
+end
+reset()
+hum.reject=1 pf.jump=true
+start(a) tick(150)
+check(hum.attempts>=2 and status.Text:match("Arrived"),"retry rejected jump")
+reset()
+start(a) tick(10) hum.Sit=true hum.SeatPart={} tick(140)
+check(not seated(hum) and hum.attempts>=1 and status.Text:match("Arrived"),"unexpected seat during travel")
+reset()
+hum.SeatPart={} hum.Sit=true
+start(a) tick(150)
+check(status.Text:match("Arrived") and not hum.Sit,"start seated")
+reset()
+local chair={IsDescendantOf=function() return true end,Position=Vector3.new(10,0,0),Sit=function(self,h) h.Sit=true h.SeatPart=self end}
+local seatItem={steps={{pos=chair.Position,seat=chair,wait=2},{pos=Vector3.new(20,0,0)}}}
+add(seatItem) start(seatItem) tick(22)
+check(hum.SeatPart==chair and hum.attempts==0,"recorded seat retained")
+tick(100) check(status.Text:match("Arrived") and hum.attempts==1,"exit planned seat")
+reset()
+pf.fail=true
+ground=function(x,z) if x<3 or x>7 then return 0 end end
+local gap=point(13)
+add(gap) start(gap) tick(150)
+check(hum.attempts>0 and status.Text:match("Arrived") and tweenCount==0,"parkour gap without navmesh")
+reset()
+pf.fail=true
+ground=function(x,z) if x<3 then return 0 elseif x>=5 and x<9 then return 3 elseif x>=11 then return 6 end end
+local ledge={pos=Vector3.new(12,6,0)}
+add(ledge) start(ledge) tick(180)
+check(hum.attempts>=2 and status.Text:match("Arrived") and tweenCount==0,"multi platform ledge ascent")
+reset()
+pf.fail=true
+local tower={pos=Vector3.new(30,40,0)}
+ground=function(x,z) return x>27 and 40 or 0 end
+workspace.ceiling=42
+add(tower) start(tower) tick(180)
+check(tweenCount==3 and status.Text:match("Arrived"),"tall target up over and down")
+reset()
+pf.fail=true ground=function(x,z) return x>27 and 40 or 0 end workspace.blocked=true
+start(tower) tick(100)
+check(paused and status.Text:match("obstructed") and tweenCount==3,"solid obstructions prevent tween")
+reset()
+pf.fail=true ground=function(x,z) return x>27 and 40 or 0 end start(tower) tick(45)
+check(current and current.tween,"tween underway")
+local savedPosition=root.Position stop("Stop") tick(100)
+check(root.Position.Y==savedPosition.Y,"cancel tween")
+reset()
+pf.fail=true tweenOn=false start(tower) tick(100)
+check(paused and status.Text:match("Tween off"),"disable fallback")
+reset()
+pf.fail=true start(tower) tick(105)
+check(paused and status.Text:match("No safe landing"),"reject missing floor")
+reset()
+local chairRoute={pos=chair.Position,seat=chair}
+add(chairRoute) start(chairRoute) tick(55)
+check(hum.SeatPart==chair and hum.attempts==0,"intentional seat target")
+reset()
+pf.fail=true
+local prevTweens=tweenCount
+ground=function(x,z)
+    if x<3 and math.abs(z)<2 then return 0 end
+    if x>3.5 and x<8 and z>2 and z<6 then return 3 end
+    if x>9 and math.abs(z)<2 then return 6 end
+end
+local turn={pos=Vector3.new(11,6,0)}
+add(turn) start(turn) tick(160)
+check(status.Text:match("Arrived") and tweenCount==prevTweens and hum.attempts>=2,"angled stepping stone")
+reset()
+pf.fail=true start(tower) tick(15) stop("Search stopped") tick(100)
+check(status.Text=="Search stopped" and not current and prevTweens==tweenCount,"stop during platform search")
+reset()
+local pickedPart={Size=Vector3.new(6,10,6),Position=Vector3.new(10,5,0),
+    CFrame={RightVector=Vector3.new(1,0,0),UpVector=up,LookVector=Vector3.new(0,0,1),
+    PointToObjectSpace=function(self,p) return p end,PointToWorldSpace=function(self,p) return p end},
+    IsDescendantOf=function() return true end,FindFirstAncestorOfClass=function() return nil end,
+    IsA=function(self,k) return k=="BasePart" end}
+local origCast=workspace.Raycast
+workspace.CurrentCamera={ViewportPointToRay=function() return {Origin=Vector3.new(0,3,0),Direction=Vector3.new(1,0,0)} end}
+function workspace:Raycast(p,d)
+    if d.X>0 then return {Position=Vector3.new(7,3,0),Normal=Vector3.new(-1,0,0),Instance=pickedPart} end
+    return {Position=Vector3.new(10,10,0),Normal=up,Instance=pickedPart}
+end
+picking=true topPick=true pick({X=4,Y=4})
+check(selected.pos.Y==10,"select top from side tap")
+workspace.Raycast=origCast
+reset()
+pf.fail=true tweenOn=false
+ground=function(x,z)
+    if math.abs(z)>.98 then return nil end
+    if x<=2.7 or x>=8.75 then return 0 end
+end
+local lip=point(15)
+add(lip) start(lip) tick(150)
+check(status.Text:match("Arrived") and hum.attempts>0,"long gap at lip")
+reset()
+pf.fail=true tweenOn=false
+ground=function(x,z)
+    if math.abs(z)>.92 then return nil end
+    if x<=2 or (x>=6.15 and x<=7.1) or x>=12.2 then return 0 end
+end
+local narrow=point(16)
+add(narrow) start(narrow) tick(150)
+check(status.Text:match("Arrived") and hum.attempts>=2,"narrow middle stone without tween")
+reset()
+local original={
+ {pos=Vector3.new(0,0,0),wait=.3},
+ {pos=Vector3.new(4,0,0),takeoff=true},
+ {pos=Vector3.new(10,0,0),jump=true,from=Vector3.new(4,0,0),wait=.22},
+ {pos=Vector3.new(15,0,0)}}
+local journey={name="Tour",steps=original}
+add(journey)
+check(reverseRow.Visible and not journey.reverse,"reverse option for recordings")
+reverseRow.Activated:Fire()
+local backwards=playback(journey)
+check(journey.reverse and resolve(journey).X==0 and backwards[1].pos.X==15 and backwards[3].from.X==10 and backwards[3].pos.X==4,"reverse jumps and endpoint")
+check(backwards[2].wait==.22 and backwards[4].wait==.3 and backwards[2].takeoff,"reverse preserves pauses")
+root.Position=Vector3.new(15,3,0)
+start(journey) tick(180)
+check(status.Text:match("Arrived") and hum.attempts==1 and root.Position.X<1.65,"end to end reverse play")
+reverseRow.Activated:Fire()
+check(playback(journey)==original and original[3].from.X==4 and resolve(journey).X==15,"restores forward data")
+local pair=playback({reverse=true,steps={{pos=Vector3.new(0,0,0)},{pos=Vector3.new(5,0,0),jump=true,from=Vector3.new(0,0,0)},{pos=Vector3.new(10,0,0),jump=true,from=Vector3.new(5,0,0)}}})
+check(pair[2].jump and pair[2].takeoff and pair[3].from.X==5,"back-to-back reverse jumps")
+reset()
+add(point(5))
+check(not reverseRow.Visible,"no reverse on plain destination")
+quickRow.Activated:Fire()
+check(not tweenOn,"quick switch disables tween")
+tweenButton.Activated:Fire()
+check(tweenOn,"movement switch re-enables tween")
+pf.fail=true ground=function(x,z) return x>27 and 40 or 0 end
+start(tower) tick(52)
+check(current and current.tween,"tween began before disable")
+local yy=root.Position.Y
+quickRow.Activated:Fire()
+tick(100)
+check(not tweenOn and not current and paused and root.Position.Y==yy,"switch cancels active tween")
+reset()
+local oldView=gui.AbsoluteSize
+for _,size in ipairs({{320,568},{800,323},{1024,768},{375,720}}) do
+ gui.AbsoluteSize={X=size[1],Y=size[2]}
+ resize()
+ check(panel.Size.X.Offset+panel.Position.X.Offset<=size[1] and panel.Size.Y.Offset+panel.Position.Y.Offset<=size[2],"panel bounds "..size[1].."x"..size[2])
+end
+gui.AbsoluteSize=oldView
+reset()
+list={}
+local recRoute={name="Trail",steps={{pos=Vector3.new(0,0,0)},{pos=Vector3.new(16,0,0)},{pos=Vector3.new(32,0,0)}}}
+local alt=point(16,6)
+local other=point(17,7)
+add(recRoute) add(alt) add(other)
+other.enabled=false
+human=true chance=100
+local function follow(testTarget)
+    start(testTarget)
+    local visits,maxZ,prior=0,0,nil
+    for _=1,230 do
+        tick(1)
+        maxZ=math.max(maxZ,root.Position.Z)
+        local via=current and current.via
+        if via and via~=prior then visits=visits+1 assert(via==alt) end
+        prior=via
+        if not current then break end
+    end
+    assert(status.Text:match("Arrived"),status.Text)
+    return visits,maxZ
+end
+local visits,z=follow(recRoute)
+check(visits==1 and z>4 and root.Position.X>31 and humanStatus:match("Visited"),"human recording detour then return")
+recRoute.reverse=true
+visits,z=follow(recRoute)
+check(visits==1 and z>4 and root.Position.X<1,"human reverse playback")
+recRoute.reverse=false
+chance=0
+visits,z=follow(recRoute)
+check(visits==0 and z<.5 and humanStatus:match("Stayed"),"zero chance across all steps")
+chance=100
+alt.enabled=false
+recRoute.reverse=true
+visits,z=follow(recRoute)
+check(visits==0 and humanStatus:match("No nearby"),"ignore disabled points")
+alt.enabled=true
+recRoute.reverse=false
+start(recRoute)
+for i=1,120 do tick(1) if current and current.via then break end end
+pause()
+check(paused and paused.via==alt and paused.tried,"saved detour during pause")
+start(recRoute,paused) tick(180)
+check(status.Text:match("Arrived") and humanStatus:match("Visited"),"resume side trip once")
+recRoute.reverse=true
+start(recRoute)
+for i=1,120 do tick(1) if current and current.via then break end end
+human=false tick(180)
+check(status.Text:match("Arrived") and root.Position.X<1,"disable human mode mid-route")
+reset()
+human=true chance=100
+local simple=point(12)
+add(simple)
+alt.pos=Vector3.new(6,0,6)
+visits,z=follow(simple)
+check(visits==1 and z>4,"short ordinary route detour")
+reset()
+human=true chance=100
+ground=function(x,z) if math.abs(z)<.55 then return 0 end end
+visits,z=follow(simple)
+check(visits==0 and z==0 and humanStatus:match("No safe"),"no detour on beam")
+reset()
+human=true chance=100
+local shortLeap={steps={{pos=Vector3.new(0,0,0),takeoff=true},{jump=true,from=Vector3.new(0,0,0),pos=Vector3.new(7,0,0)}}}
+add(shortLeap)
+visits,z=follow(shortLeap)
+check(visits==0 and z==0 and hum.attempts==1,"no detour at recorded takeoff")
+cleanup() check(not rs.render,'cleanup')
+end runTests()
+]====])
+execute("Parkour courses",[====[
+local function courseTest()
+ local dt,vx,vy,midair
+ local function update()
+   now=now+dt
+   for k=#tasks,1,-1 do
+     local ok,msg=coroutine.resume(tasks[k])
+     assert(ok,msg)
+     if coroutine.status(tasks[k])=='dead' then table.remove(tasks,k) end
+   end
+   root.CFrame=root.Position
+   if rs.render then rs.render(dt) end
+   if hum.Jump and not midair then vy=50 midair=true jumps=jumps+1 end
+   hum.Jump=false
+   local accel=midair and 115 or 170
+   vx=vx+math.clamp(hum.dir.X*16-vx,-accel*dt,accel*dt)
+   local newX=root.Position.X+vx*dt
+   local newY=root.Position.Y-3+vy*dt-98.1*dt*dt
+   vy=vy-dt*196.2
+   local gy=ground(newX,0)
+   if gy and gy<=root.Position.Y-3+.05 and newY<=gy and vy<=0 then
+      newY=gy vy=0 midair=false
+   else midair=true end
+   hum.FloorMaterial=midair and 'Air' or 'Grass'
+   root.Position=Vector3.new(newX,newY+3,0)
+   root.CFrame=root.Position
+   rs.Heartbeat:Fire(dt)
+ end
+ local total,hits=0,0
+ for _,fps in ipairs({20,30,45,60,90,120}) do
+  for idx,geometry in ipairs({
+   function(x) if x<=2.7 or x>=8.75 then return 0 end end,
+   function(x) if x<=2 or (x>=6.15 and x<=7.1) or x>=12.2 then return 0 end end,
+   function(x) if x<=4 then return 0 elseif x>=7 and x<=10 then return 3 elseif x>=13 then return 6 end end,
+   function(x) if x<=4 or x>=7 then return 0 end end,
+   function(x) if x<=4 or x>=10.4 then return 0 end end
+  }) do
+    stop("test") tick(2)
+    dt=1/fps vx=0 vy=0 midair=false
+    root.Position=Vector3.new(0,3,0)
+    hum.FloorMaterial="Grass" hum.Sit=false hum.SeatPart=nil
+    ground=geometry
+    tweenOn=false pf.fail=true jumps=0
+    local item={name="test",pos=Vector3.new(16,geometry(16),0)}
+    add(item) start(item)
+    for t=1,fps*8 do
+       update()
+       if not current or root.Position.Y< -8 then break end
+    end
+    total=total+1
+    if status.Text:match("Arrived") and jumps>0 and math.abs(root.Position.X-16)<2 then hits=hits+1
+    else print("MISS",fps,idx,jumps,root.Position.X,root.Position.Y,status.Text) end
+  end
+ end
+ print('COURSE RESULTS',hits,total)
+ assert(hits==total, 'parkour simulation failed')
+end
+courseTest()
+]====])
