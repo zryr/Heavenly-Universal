@@ -2,7 +2,8 @@
 -- Pure Lua mocks. No Roblox client, network requests or third-party dependencies.
 -- The first suite checks control flow. The second integrates simplified gravity
 -- and horizontal acceleration on five static courses at six frame rates.
--- Both use a point avatar and synthetic ground. Test actual contact physics,
+-- Island trials also model lateral steering and staggered platform edges.
+-- All suites use a point avatar and synthetic ground. Test actual contact physics,
 -- moving platforms, input handling and rendering separately in Roblox Studio.
 local file=assert(io.open("AutoWalker.lua","r"))
 local walker=file:read("*a")
@@ -502,4 +503,79 @@ local function courseTest()
  assert(hits==total, 'parkour simulation failed')
 end
 courseTest()
+]====])
+
+-- Wide runway, staggered pads, then a deep finish island. Dimensions are fixtures.
+-- Use a real second horizontal axis, gravity, limited acceleration and no navmesh.
+execute("Island crossings",[====[
+local function islands()
+local function trial(fps,layout,backward,offset)
+    stop("reset")
+    list={}
+    tick(3)
+    local dt=1/fps
+    local dy,velocity,airborne=0,Vector3.zero,false
+    local from,to=Vector3.new(-16,0,-3+offset),Vector3.new(49,0,-offset)
+    if backward then from,to=to,from end
+    local function surface(x,z)
+        if x<=0 and math.abs(z)<=30 then return 0 end
+        if x>=34 and math.abs(z)<=30 then return 0 end
+        for _,pad in ipairs(layout) do
+            if math.abs(x-pad[1])<=pad[3] and math.abs(z-pad[2])<=pad[3] then return pad[4] end
+        end
+    end
+    ground=surface
+    root.Position=from+up*3
+    hum.FloorMaterial="Grass"
+    pf.fail=true tweenOn=false jumps=0
+    local item={name="Crossing",pos=to}
+    add(item) start(item)
+    for t=1,15*fps do
+        now=now+dt
+        for k=#tasks,1,-1 do
+            local ok,msg=coroutine.resume(tasks[k])
+            assert(ok,msg)
+            if coroutine.status(tasks[k])=='dead' then table.remove(tasks,k) end
+        end
+        if rs.render then rs.render(dt) end
+        if hum.Jump and not airborne then dy=50 airborne=true jumps=jumps+1 end
+        hum.Jump=false
+        local dv=hum.dir*hum.WalkSpeed-velocity
+        local limit=(airborne and 115 or 170)*dt
+        velocity=velocity+(dv.Magnitude>limit and dv.Unit*limit or dv)
+        local p=root.Position+velocity*dt
+        local y=p.Y-3+dy*dt-98.1*dt*dt
+        dy=dy-196.2*dt
+        local floor=surface(p.X,p.Z)
+        if floor and floor<=root.Position.Y-3+.05 and y<=floor and dy<=0 then
+            y=floor dy=0 airborne=false
+        else airborne=true end
+        hum.FloorMaterial=airborne and 'Air' or 'Grass'
+        root.Position=Vector3.new(p.X,y+3,p.Z)
+        rs.Heartbeat:Fire(dt)
+        if not current or y< -6 then break end
+    end
+    return status.Text:match("Arrived") and jumps>=4 and (root.Position-up*3-to).Magnitude<2 and tweenCount==0
+end
+local layouts={
+    {{7,7,2.6,0},{16,11,2.4,0},{26,6,2.7,0}},
+    {{7,-8,2.8,1},{17,-12,2.8,2},{27,-6,2.8,1}},
+    {{7,4,2.5,0},{17,-1,2.6,0},{27,4,2.6,0}},
+    {{7,11,2.7,0},{17,14,2.6,0},{27,11,2.7,0}}
+}
+local passed,total=0,0
+for i,map in ipairs(layouts) do
+    for _,fps in ipairs({20,30,45,60,90,120}) do
+        for _,offset in ipairs({0,7,-7}) do
+            for _,back in ipairs({false,true}) do
+                total=total+1
+                if trial(fps,map,back,offset) then passed=passed+1
+                else print("MISS",i,fps,back,offset,jumps,status.Text,root.Position.X,root.Position.Z) end
+            end
+        end
+    end
+end
+print("ISLAND RESULTS",passed,total)
+assert(passed==total,"staggered island test failed")
+end islands()
 ]====])
