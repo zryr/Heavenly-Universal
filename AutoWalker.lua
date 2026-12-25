@@ -67,8 +67,26 @@ local function listen(event, fn)
 end
 local list, selected, last = {}, nil, nil
 local mode, auto, delay = "Single", false, 2
-local options={delayMax=2,autoRetry=true,keepTrying=true,drift=30,hop=10}
+local options={delayEnabled=true,delayMax=2,autoRetry=true,keepTrying=true,drift=30,hop=10}
+local spawnState={}
+function spawnState.parse(text)
+    local function seconds(value)
+        local n,unit=value:match("^%s*(%d+)%s*([smh]?)%s*$")
+        if not n then return end
+        local amount=tonumber(n)*(({s=1,m=60,h=3600})[unit] or 1)
+        if amount<=2147483647 then return amount end
+    end
+    local clean=text:lower():gsub("–","-"):gsub("—","-")
+    local left,right=clean:match("^([^-]+)%-([^-]+)$")
+    local a,b=seconds(left or clean),seconds(right or clean)
+    if a and b and a<=b then return a,b end
+end
+function spawnState.format(t)
+    local h,m,s=math.floor(t/3600),math.floor(t/60)%60,t%60
+    return (h>0 and h.."h " or "")..(m>0 and m.."m " or "")..((s>0 or t==0) and s.."s" or "")
+end
 local function respawnDelay()
+    if not options.delayEnabled then return 0 end
     if delay>=options.delayMax then return delay end
     return math.random(delay,options.delayMax)
 end
@@ -79,10 +97,10 @@ local redraw, refresh, start, stop, finishRecord, updateMarker
 local direction = Vector3.zero
 local function rig()
     local char = player.Character
-    if not char or not char.Parent then return end
+    if not char or not char.Parent or char==spawnState.removing then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
     local root = char:FindFirstChild("HumanoidRootPart")
-    if hum and root and hum.Health > 0 then return hum,root end
+    if hum and root and hum.Parent==char and root.Parent==char and hum.Health > 0 then return hum,root end
 end
 local function grounded(h)
     return h.FloorMaterial ~= Enum.Material.Air
@@ -189,7 +207,13 @@ local rail=round(make("Frame",panel,{BackgroundColor3=muted,Position=UDim2.fromO
 local fill=round(make("Frame",rail,{BackgroundColor3=sky,Size=dim(0,0,1,0)}))
 local function say(s)
     if disposed then return end
+    if status.Text==s then return end
     status.Text=s
+    local waiting=pending or s:find("Retry") or s:find("Waiting")
+    local color=waiting and rgb(255,213,142) or s:match("^Arrived") and rgb(135,232,205) or sky
+    emblem.BackgroundColor3=color
+    fill.BackgroundColor3=color
+    status.TextColor3=waiting and color or white
     local done,total=s:match("(%d+)/(%d+)$")
     local ratio=done and tonumber(total)>0 and tonumber(done)/tonumber(total)
     fill.Size=dim(ratio or (s:match("^Arrived") and 1 or 0),0,1,0)
@@ -209,21 +233,29 @@ local body = make("ScrollingFrame",panel,{BackgroundTransparency=1,BorderSizePix
 local controls=make("Frame",panel,{BackgroundTransparency=1,Position=UDim2.fromOffset(7,93),Size=dim(1,-14,0,84)})
 local prefs=make("ScrollingFrame",panel,{BackgroundTransparency=1,BorderSizePixel=0,
     Position=body.Position,Size=body.Size,ScrollBarThickness=3,ScrollBarImageColor3=sky,
-    CanvasSize=UDim2.fromOffset(0,935),ScrollingDirection=Enum.ScrollingDirection.Y,Visible=false})
-local routesTab,optionsTab
-local function showOptions(show)
-    body.Visible=not show
-    prefs.Visible=show
-    routesTab.BackgroundTransparency=show and .78 or 0
-    optionsTab.BackgroundTransparency=show and 0 or .78
-    routesTab.TextColor3=show and subtle or white
-    optionsTab.TextColor3=show and white or subtle
-    routesTab.BackgroundColor3=show and muted or selectedBg
-    optionsTab.BackgroundColor3=show and selectedBg or muted
+    CanvasSize=UDim2.fromOffset(0,554),ScrollingDirection=Enum.ScrollingDirection.Y,Visible=false})
+local recovery=make("ScrollingFrame",panel,{BackgroundTransparency=1,BorderSizePixel=0,
+    Position=body.Position,Size=body.Size,ScrollBarThickness=3,ScrollBarImageColor3=sky,
+    CanvasSize=UDim2.fromOffset(0,421),ScrollingDirection=Enum.ScrollingDirection.Y,Visible=false})
+local tabs={}
+for i,page in ipairs({body,prefs,recovery}) do
+    local tab=button(controls,({"Routes","Movement","Respawn"})[i],(i-1)/3,44,1/3,function()
+        for _,v in ipairs(tabs) do
+            local on=v.page==page
+            v.page.Visible=on
+            v.button.BackgroundTransparency=on and 0 or .66
+            v.button.TextColor3=on and sky or subtle
+            v.button.BackgroundColor3=on and selectedBg or muted
+            v.line.Visible=on
+        end
+    end)
+    local line=round(make("Frame",tab,{BackgroundColor3=sky,BorderSizePixel=0,
+        Position=dim(.25,0,1,-3),Size=dim(.5,0,0,2),Visible=i==1}))
+    tabs[i]={page=page,button=tab,line=line}
+    tab.BackgroundTransparency=i==1 and 0 or .66
+    tab.TextColor3=i==1 and sky or subtle
+    tab.BackgroundColor3=i==1 and selectedBg or muted
 end
-routesTab=button(controls,"Routes",0,44,.5,function() showOptions(false) end)
-optionsTab=button(controls,"Movement",.5,44,.5,function() showOptions(true) end)
-showOptions(false)
 local top = make("Frame",panel,{Position=dim(.61,0,0,5),Size=dim(.38,0,0,40),BackgroundTransparency=1})
 local fold
 fold = button(top,"–",0,0,.4,function()
@@ -266,13 +298,14 @@ local function cancelRun()
     pending = nil
 end
 stop = function(message)
+    if (pending or current) and not rig() then spawnState.skip=true end
     cancelRun()
     paused,recording,picking = nil,nil,false
     say(message)
     refresh()
 end
 local function valid(run)
-    return current==run and not disposed and player.Character==run.char and run.root.Parent==run.char
+    return current==run and not disposed and player.Character==run.char and run.char.Parent and run.root.Parent==run.char
         and run.h.Parent==run.char and run.h.Health>0
 end
 local function waitFor(run,seconds)
@@ -387,7 +420,10 @@ local function safeFinish(root,pos)
     return true
 end
 
-local function steer(run,pos,jump,check,precise,climb,style)
+local function launchTolerance(run)
+    return math.clamp(run.h.WalkSpeed*(run.frameTime or 1/45)*.55,.16,.44)
+end
+local function steer(run,pos,jump,check,precise,climb,style,takeoff,turn)
     if not valid(run) then return false,"Cancelled" end
     local root,h=run.root,run.h
     local startTime,progress,best=os.clock(),os.clock(),math.huge
@@ -404,7 +440,9 @@ local function steer(run,pos,jump,check,precise,climb,style)
         local delta=flat(pos-root.Position)
         local distance=delta.Magnitude
         local floor=grounded(h)
-        local tolerance=precise and .42 or 1.3
+        -- Launch on the nearest frame instead of reversing after crossing the lip.
+        local tolerance=takeoff and launchTolerance(run)
+            or precise and .42 or 1.3
         local height=pos.Y-root.Position.Y
         if style and human and not jump then
             local along=flat(root.Position-style.start):Dot(style.axis)
@@ -428,6 +466,10 @@ local function steer(run,pos,jump,check,precise,climb,style)
             -- Brake over the last fraction of a stud to avoid oscillation at low FPS.
             local limit=math.max(.5,h.WalkSpeed*(run.frameTime or 1/45))
             local throttle=math.min(1,distance/limit)
+            if turn then
+                -- Bleed sideways momentum before turning on a small platform.
+                throttle=math.min(throttle,math.sqrt(2*105*distance)/math.max(1,h.WalkSpeed))
+            end
             if jump and airborne and not floor then
                 -- Taper steering before touchdown so momentum does not carry us over a thin pad.
                 local cap=math.sqrt(2*90*math.max(0,distance-.05))
@@ -467,7 +509,7 @@ end
 local function islandRoute(run,origin,goal,edge,reach)
     local span=flat(goal-origin)
     local length=span.Magnitude
-    if length<9 or length>155 or math.abs(goal.Y-origin.Y)>18 then return end
+    if length<4 or length>155 or math.abs(goal.Y-origin.Y)>18 then return end
     local forward=span.Unit
     local side=Vector3.new(-forward.Z,0,forward.X)
     local fine=run.retrying and length<=105
@@ -561,6 +603,82 @@ local function islandRoute(run,origin,goal,edge,reach)
         local cross=Vector3.new(-dir.Z,0,dir.X)*(fine and .38 or .52)
         return support(p+cross) and support(p-cross) and not cast(p+up*.1,up*4.6)
     end
+    -- When a sign or a cutout blocks the straight run, find a walk on the
+    -- sampled component, then remove every bend with clear ground between it.
+    local function approach(plan,group,a,b,launchPoint)
+        if (a-b).Magnitude<=.15 then return true end
+        if not walkable(a,b) then
+            local function closest(p)
+                local best,dist=nil,math.huge
+                for _,node in ipairs(cells) do
+                    if node.group==group then
+                        local d=(node.p-p).Magnitude
+                        if d<dist and d<3 and walkable(p,node.p) then best,dist=node,d end
+                    end
+                end
+                return best
+            end
+            local head,tail=closest(a),closest(b)
+            if not head or not tail then return false end
+            local prev,queue={[head]=head},{head}
+            local n=1
+            while not prev[tail] and n<=#queue do
+                if not alive(12) then return false end
+                local at=queue[n]
+                n=n+1
+                for _,offset in ipairs(dirs) do
+                    local q=grid[at.id+offset]
+                    if q and q.group==group and not prev[q] and walkable(at.p,q.p) then
+                        prev[q]=at
+                        table.insert(queue,q)
+                    end
+                end
+            end
+            if not prev[tail] then return false end
+            local path={b}
+            while true do
+                table.insert(path,tail.p)
+                if tail==head then break end
+                tail=prev[tail]
+            end
+            local i=#path
+            while i>0 do
+                local nextIndex=i
+                for k=i-1,1,-1 do
+                    if not alive(6) then return false end
+                    if not walkable(a,path[k]) then break end
+                    nextIndex=k
+                end
+                if nextIndex>1 then table.insert(plan,{p=path[nextIndex]}) end
+                a=path[nextIndex]
+                i=nextIndex-1
+            end
+        end
+        table.insert(plan,{p=b,takeoff=launchPoint})
+        return true
+    end
+    -- Coarse grid pairs miss diagonal corners. Refine along the world axes
+    -- and the gap direction, retaining ground on all sides of each contact.
+    local function refine(p,target,margin)
+        local x,z=Vector3.new(1,0,0),Vector3.new(0,0,1)
+        local function inside(q)
+            local v=support(q)
+            if v and support(v+x*margin) and support(v-x*margin)
+                and support(v+z*margin) and support(v-z*margin) then return v end
+        end
+        local axis=flat(target-p).Unit
+        local at=inside(p) or inside(p-axis*(margin+.12))
+        if not at then return end
+        for _,step in ipairs({1,.5,.25,.125,.0625}) do
+            for _,dir in ipairs({x,z,axis}) do
+                local d=flat(target-at):Dot(dir)
+                if math.abs(d)>step*.5 then
+                    at=inside(at+dir*(d>0 and step or -step)) or at
+                end
+            end
+        end
+        return at
+    end
     local start=first.group
     start.cost=0
     start.at=origin
@@ -572,17 +690,28 @@ local function islandRoute(run,origin,goal,edge,reach)
         end
         if not src then return end
         if src==finish.group then
-            if not walkable(src.at,goal) then return end
             local chain={}
             while src.prev do table.insert(chain,1,src) src=src.prev end
             local plan={}
             for _,g in ipairs(chain) do
-                if (g.prev.at-g.lip).Magnitude>.15 then
-                    table.insert(plan,{p=g.lip,takeoff=true})
+                local p=g.prev.at
+                local dir=flat(g.at-g.lip).Unit
+                if flat(g.at-g.lip).Magnitude>reach*.76 then
+                    -- Turn before the edge so that forward speed carries across.
+                    for _,d in ipairs({2.6,2,1.4}) do
+                        local back=support(g.lip-dir*d)
+                        if back and room(back,dir) and walkable(back,g.lip)
+                            and ((g.lip-p).Magnitude<1.5 or flat(g.lip-p).Unit:Dot(dir)<.94) then
+                            if not approach(plan,g.prev,p,back,false) then return end
+                            p=back
+                            break
+                        end
+                    end
                 end
+                if not approach(plan,g.prev,p,g.lip,true) then return end
                 table.insert(plan,{p=g.at,jump=true})
             end
-            table.insert(plan,{p=goal})
+            if not approach(plan,finish.group,finish.group.at,goal,false) then return end
             return plan
         end
         src.done=true
@@ -607,21 +736,40 @@ local function islandRoute(run,origin,goal,edge,reach)
         for dest,pool in pairs(pairsByGroup) do
             table.sort(pool,function(a,b) return a.score<b.score end)
             local accepted=0
+            local function consider(lip,land,narrow)
+                if not lip or not land then return end
+                local gap=flat(land-lip).Magnitude
+                local cost=src.cost+(lip-src.at).Magnitude+gap*1.5+4
+                if gap<=1 or (dest.cost and cost>=dest.cost) then return end
+                local dir=flat(land-lip).Unit
+                if narrow then
+                    if cast(lip+up*.1,up*4.6) or cast(land+up*.1,up*4.6) then return end
+                elseif not room(lip,dir) or not room(land,dir) then return end
+                if edge(lip,land)=="jump" then
+                    dest.prev,dest.at,dest.lip,dest.cost=src,land,lip,cost
+                    accepted=accepted+1
+                end
+            end
             for i=1,math.min(fine and 28 or 14,#pool) do
                 if not alive(52) then return end
                 local pair=pool[i]
                 local delta=flat(pair.b-pair.a)
                 if delta.Magnitude>.5 then
                     local dir=delta.Unit
-                    local lip=inward(pair.a,dir,pair.b.Y-pair.a.Y>1.3 and 1.15 or (fine and .32 or .55))
-                    local land=inward(pair.b,dir*(-1),fine and .59 or .96)
-                    local gap=flat(land-lip).Magnitude
-                    local cost=src.cost+(lip-src.at).Magnitude+gap*1.5+4
-                    if (not dest.cost or cost<dest.cost) and gap>1 and room(lip,dir) and room(land,dir)
-                        and walkable(src.at,lip) and edge(lip,land)=="jump" then
-                        dest.prev,dest.at,dest.lip,dest.cost=src,land,lip,cost
-                        accepted=accepted+1
-                        if accepted>=2 then break end
+                    consider(inward(pair.a,dir,pair.b.Y-pair.a.Y>1.3 and 1.15 or (fine and .32 or .55)),
+                        inward(pair.b,dir*(-1),fine and .59 or .96))
+                    if accepted>=2 then break end
+                end
+            end
+            if accepted==0 and not dest.cost then
+                for i=1,math.min(5,#pool) do
+                    if not alive(142) then return end
+                    local a,b=pool[i].a,pool[i].b
+                    if flat(b-a).Magnitude>1 then
+                        local lip=refine(a,b,b.Y-a.Y>1.3 and .85 or .26)
+                        local land=lip and refine(b,lip,.34)
+                        consider(lip,land,true)
+                        if accepted>0 then break end
                     end
                 end
             end
@@ -771,7 +919,10 @@ local function traverse(run,target,goal)
     run.parkourIssue=nil
     local steps=parkourPath(run,feet(run.root),goal)
     if not steps or not valid(run) then
-        if run.islandCount then run.parkourIssue="No safe link among "..run.islandCount.." surfaces" end
+        if run.islandCount then
+            local v,g=motion(run.h)
+            run.parkourIssue=string.format("Blocked · %d surfaces · jump ~%.1f studs",run.islandCount,2*v/g*run.h.WalkSpeed)
+        end
         return false
     end
     local function changed()
@@ -780,12 +931,13 @@ local function traverse(run,target,goal)
     end
     for i,step in ipairs(steps) do
         say((step.jump and "Jump" or step.takeoff and "Approach" or "Walk").."  ·  "..i.."/"..#steps)
-        local ok,why=steer(run,step.p,step.jump,changed,true)
+        local ok,why=steer(run,step.p,step.jump,changed,true,false,nil,step.takeoff,
+            not step.jump and steps[i+1] and steps[i+1].takeoff)
         if not ok then
             run.parkourIssue=(why or "Blocked").." at "..i.."/"..#steps
             return false
         end
-        if not (steps[i+1] and steps[i+1].jump) then brake() end
+        if i==#steps or step.jump then brake() end
     end
     return not changed() and (feet(run.root)-goal).Magnitude<1.8
 end
@@ -887,10 +1039,11 @@ local function navigate(run,target,precise,canDetour)
         local goal = resolve(target)
         if not goal then return false,"Target unavailable" end
         local here = feet(run.root)
-        if (goal-here).Magnitude <= (precise and .42 or 1.6) then return true end
+        local lip=target.takeoff and launchTolerance(run)
+        if (goal-here).Magnitude <= (lip or precise and .42 or 1.6) then return true end
         if precise and (goal-here).Magnitude<=2.5 and math.abs(here.Y-goal.Y)<.55
             and not needsJump(here,goal) then
-            local reached=steer(run,goal,false,nil,true)
+            local reached=steer(run,goal,false,nil,true,false,nil,target.takeoff)
             if reached then return true end
             if not valid(run) then return false,"Cancelled" end
         end
@@ -898,7 +1051,7 @@ local function navigate(run,target,precise,canDetour)
         if attempt==1 and run.item.steps and not target.seat and not run.via
             and openFloor(here,goal,.65,5) then
             local style=run.styleAllowed and variation(run,here,goal)
-            local ok,msg=steer(run,goal,false,nil,precise,false,style)
+            local ok,msg=steer(run,goal,false,nil,precise,false,style,target.takeoff)
             if ok or not valid(run) then return ok,msg end
         end
         brake()
@@ -1058,11 +1211,11 @@ local function travel(run)
             local at=feet(run.root)
             if run.retrying and (at-step.pos).Magnitude<(at-step.from).Magnitude and safeFinish(run.root,step.pos) then
                 ok,msg=steer(run,step.pos,false,nil,true)
-            elseif (run.retries or 0)>=2 and run.retries%2==0 then
+            elseif (run.replanIndex==run.index and parkour) or ((run.retries or 0)>=2 and run.retries%2==0) then
                 -- Re-scan from the actual landing instead of using a stale recorded launch forever.
                 ok,msg=navigate(run,step,true,false)
             else
-                ok,msg=navigate(run,{pos=step.from},true,false)
+                ok,msg=navigate(run,{pos=step.from,takeoff=true},true,false)
                 if ok then ok,msg=steer(run,step.pos,true,nil,true) end
             end
         else
@@ -1079,6 +1232,7 @@ local function travel(run)
         if not ok then return false,msg end
         if not valid(run) then return false,"Cancelled" end
         if step.wait or step.seat or run.index==#steps then brake() end
+        if run.replanIndex==run.index then run.replanIndex=nil end
         run.retrying=false
         run.retries=0
         sitAt(run,step.seat)
@@ -1100,7 +1254,7 @@ local function travel(run)
     return true
 end
 local function saveProgress(run)
-    return {item=run.item,index=run.index,tried=run.tried,via=run.via}
+    return {item=run.item,index=run.index,tried=run.tried,via=run.via,replanIndex=run.replanIndex}
 end
 local function pause()
     if not current then return end
@@ -1109,18 +1263,40 @@ local function pause()
     say("Paused  ·  "..paused.item.name)
     refresh()
 end
+-- Only Heartbeat advances the waiting ticket. Character events can arrive in
+-- either order relative to health changes and an outstanding path request.
+function spawnState.queue(item,kind,resume)
+    cancelRun()
+    paused,picking=nil,false
+    spawnState.skip=nil
+    pending={item=item,kind=kind,resume=resume,delay=kind=="start" and 0 or respawnDelay()}
+    say("Waiting for character  ·  "..item.name)
+    refresh()
+end
+function spawnState.interrupt(run)
+    if current==run and not disposed then
+        -- A new avatar starts from spawn, not a recorded midair takeoff.
+        -- Re-scan the interrupted jump on replay instead of repeating a bad takeoff.
+        spawnState.queue(run.item,"restart",{index=1,replanIndex=run.index})
+    end
+end
 start = function(item,resume)
     if recording then say("Save the recording first") return end
     cancelRun()
-    pending,paused,picking=nil,nil,false
-    local h,root=rig()
-    if not h or not item or not item.enabled or not table.find(list,item) then
-        say(not h and "Character unavailable" or "Select an enabled route")
+    paused,picking=nil,false
+    if not item or not item.enabled or not table.find(list,item) then
+        say("Select an enabled route")
         refresh()
         return
     end
+    local h,root=rig()
+    if not h or not (grounded(h) or seated(h)) then
+        spawnState.queue(item,"start",resume)
+        return
+    end
+    spawnState.skip=nil
     local run={item=item,char=player.Character,h=h,root=root,index=resume and resume.index or 1,
-        tried=resume and resume.tried,via=resume and resume.via}
+        tried=resume and resume.tried,via=resume and resume.via,replanIndex=resume and resume.replanIndex}
     current,last,selected=run,item,item
     say("Planning  ·  "..item.name)
     redraw()
@@ -1142,6 +1318,7 @@ start = function(item,resume)
             if not options.autoRetry or (run.retries>3 and not options.keepTrying) then break end
         end
         if current~=run then return end
+        if not valid(run) then spawnState.interrupt(run) return end
         cancelRun()
         if not success then warn("Heavenly Walker",ok) reason="Planner error" end
         if success and ok then
@@ -1311,12 +1488,13 @@ local function mark(pos)
     marker.Position=pos+Vector3.new(0,.6,0)
 end
 updateMarker=function()
-    local point=resolve(current and (current.via or current.item) or selected)
+    local point=resolve(current and (current.via or current.item) or pending and pending.item or selected)
     if point then mark(point) elseif marker then marker:Destroy() marker=nil end
 end
 
 local play=button(controls,"Start",0,0,.33,function()
-    if current then pause()
+    if pending then stop("Start cancelled")
+    elseif current then pause()
     elseif paused then start(paused.item,paused)
     else start(selected) end
 end)
@@ -1351,16 +1529,16 @@ local pickMode=button(body,"",.67,0,.33,function()
     say(topPick and "Target the top center of a part" or "Target the tapped surface")
     refresh()
 end)
-local function heading(text,y)
-    local title=label(prefs,text,6,y,-10,28)
+local function heading(text,y,page)
+    local title=label(page or prefs,text,6,y,-10,28)
     title.TextColor3=sky
     title.Font=Enum.Font.GothamBold
     title.TextSize=11
 end
 heading("TRAVEL",0)
-heading("RECOVERY",274)
-heading("AFTER RESPAWN",437)
-heading("ROUTE VARIATION",666)
+heading("ROUTE VARIATION",277)
+heading("AFTER RESPAWN",0,recovery)
+heading("MISSED JUMPS & BLOCKED ROUTES",256,recovery)
 local function toggleTween()
     tweenOn=not tweenOn
     if not tweenOn and current and current.tween then pause() end
@@ -1375,22 +1553,22 @@ local showStand=switch(prefs,"Auto stand","Leave unplanned seats",205,function()
     autoStand=not autoStand
     refresh()
 end)
-local showRetry=switch(prefs,"Auto retry","Retry failed steps after 1, 2 and 4 seconds",304,function()
+local showRetry=switch(recovery,"Auto retry","Try again after 1, 2 and 4 seconds",286,function()
     options.autoRetry=not options.autoRetry
     refresh()
 end)
-local showKeep=switch(prefs,"Keep trying","Slow down to one retry per minute",370,function()
+local showKeep=switch(recovery,"Keep trying","Back off to one retry per minute",350,function()
     options.keepTrying=not options.keepTrying
     refresh()
 end)
-local modeButton=button(prefs,"",0,518,1,function()
+local modeButton=button(recovery,"",0,208,1,function()
     mode=({Single="In order",["In order"]="Random",Random="Single"})[mode]
     last=nil
     refresh()
 end)
-local showRespawn=switch(prefs,"Run after respawn",nil,468,function()
+local showRespawn=switch(recovery,"Start when idle","Also run after an idle respawn",146,function()
     auto=not auto
-    if not auto and pending then pending=nil say("Start cancelled") end
+    if not auto and pending and pending.kind=="idle" then pending=nil say("Start cancelled") end
     refresh()
 end)
 local function stepper(y,title,adjust)
@@ -1400,23 +1578,57 @@ local function stepper(y,title,adjust)
     return titleLabel
 end
 local speedLabel=stepper(94,"Tween speed",function(d) tweenSpeed=math.clamp(tweenSpeed+2*d,6,60) end)
-local delayLabel=stepper(564,"Minimum",function(d)
-    delay=math.clamp(delay+d,0,120)
-    options.delayMax=math.max(delay,options.delayMax)
+local delayUI={hint="Ranges accepted · s, m, h · 20s-2m"}
+delayUI.info=label(recovery,"Active routes restart automatically.",7,24,-14,23)
+delayUI.info.TextColor3=subtle
+delayUI.info.TextSize=12
+delayUI.card=round(make("Frame",recovery,{Position=UDim2.fromOffset(2,51),Size=dim(1,-6,0,85),
+    BackgroundColor3=muted,BorderSizePixel=0}))
+outline(delayUI.card)
+delayUI.row=button(delayUI.card,"",0,3,1,function()
+    options.delayEnabled=not options.delayEnabled
+    if pending and pending.kind~="start" then pending.delay=respawnDelay() end
+    refresh()
 end)
-local maxLabel=stepper(611,"Maximum",function(d)
-    options.delayMax=math.clamp(options.delayMax+d,0,120)
-    delay=math.min(delay,options.delayMax)
+delayUI.row.Size=dim(1,-127,0,44)
+delayUI.box=round(make("TextLabel",delayUI.row,{Size=UDim2.fromOffset(23,23),Position=UDim2.fromOffset(10,14),
+    Font=Enum.Font.GothamBold,TextSize=17,TextColor3=ink,Text=""}))
+outline(delayUI.box,.4)
+delayUI.title=label(delayUI.row,"Delay",41,6,-42,39)
+delayUI.title.TextSize=13
+delayUI.title.Font=Enum.Font.GothamBold
+delayUI.field=round(make("TextBox",delayUI.card,{Position=dim(1,-120,0,7),Size=UDim2.fromOffset(111,38),
+    Text="2s",PlaceholderText="20s-2m",TextColor3=white,Font=Enum.Font.GothamMedium,TextSize=14,
+    BackgroundColor3=ink,ClearTextOnFocus=false,ClipsDescendants=true}))
+outline(delayUI.field,.58)
+delayUI.help=label(delayUI.card,delayUI.hint,11,46,-16,33)
+delayUI.help.TextWrapped=true
+delayUI.help.TextSize=11
+delayUI.help.TextColor3=subtle
+delayUI.value="2s"
+listen(delayUI.field.FocusLost,function()
+    local a,b=spawnState.parse(delayUI.field.Text)
+    if a then
+        delay,options.delayMax=a,b
+        delayUI.value=delayUI.field.Text:lower():gsub("%s",""):gsub("–","-"):gsub("—","-")
+        delayUI.help.Text=delayUI.hint
+        delayUI.help.TextColor3=subtle
+        if pending and pending.kind~="start" then pending.delay=respawnDelay() end
+    else
+        delayUI.help.Text="Use 20s or 20s-2m · shorter time first"
+        delayUI.help.TextColor3=rgb(255,194,157)
+    end
+    delayUI.field.Text=delayUI.value
 end)
-local showHuman=switch(prefs,"Human Mode","Vary movement on open ground",695,function()
+local showHuman=switch(prefs,"Human Mode","Vary movement on open ground",306,function()
     human=not human
     reportHuman(human and "One chance per walk · add nearby points" or "Movement variation off")
     refresh()
 end)
-local chanceLabel=stepper(756,"Chance",function(d) chance=math.clamp(chance+d*5,0,100) end)
-local driftLabel=stepper(801,"Drift",function(d) options.drift=math.clamp(options.drift+5*d,0,100) end)
-local hopLabel=stepper(846,"Hops",function(d) options.hop=math.clamp(options.hop+5*d,0,100) end)
-humanInfo=label(prefs,humanStatus,9,886,-18,46)
+local chanceLabel=stepper(367,"Chance",function(d) chance=math.clamp(chance+d*5,0,100) end)
+local driftLabel=stepper(412,"Drift",function(d) options.drift=math.clamp(options.drift+5*d,0,100) end)
+local hopLabel=stepper(457,"Hops",function(d) options.hop=math.clamp(options.hop+5*d,0,100) end)
+humanInfo=label(prefs,humanStatus,9,497,-18,46)
 humanInfo.TextWrapped=true
 humanInfo.TextColor3=subtle
 humanInfo.TextSize=12
@@ -1449,7 +1661,7 @@ local remove=button(body,"Delete",.7,94,.3,function()
         task.delay(3,function() if not disposed then confirm=nil refresh() end end)
         return
     end
-    if (current and current.item==selected) or (paused and paused.item==selected) then stop("Removed route") end
+    if (current and current.item==selected) or (paused and paused.item==selected) or (pending and pending.item==selected) then stop("Removed route") end
     local i=table.find(list,selected)
     table.remove(list,i)
     if selected==last then last=nil end
@@ -1460,7 +1672,7 @@ end)
 local quickTween,quickRow=switch(body,"Tween fallback",nil,0,toggleTween)
 local showReverse,reverseRow=switch(body,"Reverse playback",nil,0,function()
     if not selected or not selected.steps then return end
-    if (current and current.item==selected) or (paused and paused.item==selected) then
+    if (current and current.item==selected) or (paused and paused.item==selected) or (pending and pending.item==selected) then
         stop("Direction changed")
     end
     selected.reverse=not selected.reverse
@@ -1485,7 +1697,7 @@ refresh=function()
     speedLabel.Text="Speed   "..tweenSpeed.." studs/s"
     speedLabel.TextColor3=tweenOn and white or subtle
     active(pickMode,topPick)
-    play.Text=current and "Pause" or paused and (paused.failed and "Retry" or "Resume") or "Start"
+    play.Text=pending and "Cancel" or current and "Pause" or paused and (paused.failed and "Retry" or "Resume") or "Start"
     record.Text=recording and "Save walk" or "Record"
     active(record,recording~=nil)
     picker.Text=picking and "Cancel pick" or "Pick target"
@@ -1493,8 +1705,10 @@ refresh=function()
     modeButton.Text="Playback   ·   "..mode
     showRetry(options.autoRetry)
     showKeep(options.keepTrying)
-    delayLabel.Text="Min delay   "..delay.."s"
-    maxLabel.Text="Max delay   "..options.delayMax.."s"
+    delayUI.box.Text=options.delayEnabled and "✓" or ""
+    delayUI.box.BackgroundColor3=options.delayEnabled and sky or ink
+    delayUI.field.TextColor3=options.delayEnabled and white or subtle
+    delayUI.row.BackgroundColor3=options.delayEnabled and selectedBg or muted
     driftLabel.Text="Side drift   "..options.drift.."%"
     hopLabel.Text="Extra jumps   "..options.hop.."%"
     chanceLabel.Text="Detour chance  "..chance.."%"
@@ -1532,7 +1746,7 @@ redraw=function()
         end
         local toggle=button(rows,item.enabled and "On" or "Off",.78,(n-1)*43,.22,function()
             item.enabled=not item.enabled
-            if not item.enabled and ((current and current.item==item) or (paused and paused.item==item)) then
+            if not item.enabled and ((current and current.item==item) or (paused and paused.item==item) or (pending and pending.item==item)) then
                 stop("Route disabled")
             end
             redraw()
@@ -1545,39 +1759,50 @@ redraw=function()
     refresh()
 end
 
-local function resetCharacter()
-    cancelRun()
-    paused,picking=nil,false
+local function resetCharacter(char)
+    if char and char~=player.Character and player.Character and (not current or current.char~=char) then return end
+    spawnState.removing=char or player.Character
+    if current then spawnState.interrupt(current) end
     if recording then finishRecord() end
-    say("Waiting for character")
+    picking=false
+    if pending then
+        pending.readyAt=nil
+        say("Waiting for character  ·  "..pending.item.name)
+    elseif not paused then
+        say("Waiting for character")
+    end
     refresh()
 end
 local function spawned(char)
-    resetCharacter()
-    if not auto then say("Ready") return end
-    local ticket={delay=respawnDelay()}
-    pending=ticket
-    task.spawn(function()
-        local readyAt
-        local timeout=os.clock()+25
-        while pending==ticket and player.Character==char and not disposed do
-            local h=rig()
-            if h and (grounded(h) or (autoStand and seated(h))) then
-                readyAt=readyAt or os.clock()
-                local left=math.ceil(readyAt+ticket.delay-os.clock())
-                if left<=0 then
-                    pending=nil
-                    start(choose(list,mode,selected,last,math.random))
-                    return
-                end
-                say("Starting in "..left.."s  ·  Stop to cancel")
-            else
-                readyAt=nil
-                if os.clock()>timeout then pending=nil say("Spawn timed out") return end
-            end
-            task.wait(.1)
-        end
-    end)
+    if char~=player.Character then return end
+    spawnState.removing=nil
+    if current and current.char~=char then spawnState.interrupt(current) end
+    local skip=spawnState.skip
+    spawnState.skip=nil
+    if pending or current or paused or recording or skip then return end
+    local item=auto and choose(list,mode,selected,last,math.random)
+    if item then spawnState.queue(item,"idle") else say("Ready") end
+end
+function spawnState.advance(ticket)
+    local item=ticket.item
+    if not item.enabled or not table.find(list,item) then stop("Route unavailable") return end
+    local h,root=rig()
+    if not h or not (grounded(h) or seated(h)) then
+        ticket.readyAt=nil
+        say("Waiting for character  ·  "..item.name)
+        return
+    end
+    if not ticket.readyAt or ticket.root~=root then
+        ticket.root=root
+        ticket.readyAt=os.clock()
+    end
+    local left=math.ceil(ticket.readyAt+ticket.delay-os.clock())
+    if left>0 then
+        say("Starting in "..spawnState.format(left).." · "..item.name)
+        return
+    end
+    pending=nil
+    start(item,ticket.resume)
 end
 listen(player.CharacterRemoving,resetCharacter)
 listen(player.CharacterAdded,spawned)
@@ -1589,7 +1814,8 @@ listen(Run.Heartbeat,function(dt)
     if elapsed>=.05 then
         elapsed=0
         if recording then sample(recording) end
-        if current and not valid(current) then stop("Waiting for respawn") end
+        if current and not valid(current) then spawnState.interrupt(current) end
+        if pending then spawnState.advance(pending) end
     end
     if preview>=.2 then preview=0 updateMarker() end
 end)
