@@ -907,13 +907,13 @@ local function parkourPath(run,origin,goal)
     local speed=h.WalkSpeed
     if speed<=0 or v<1 then return end
     local reach=math.clamp(2*v/g*speed*.92,2,15)
-    local function edge(a,b,running)
+    local function edge(a,b,running,knownGap)
         local dy=b.Y-a.Y
         local d=flat(b-a).Magnitude
         if dy>rise or dy< -12 or d<.5 then return end
         local t=(v+math.sqrt(math.max(0,v*v-2*g*dy)))/g
         if d>speed*t*(running and .994 or .95) then return end
-        local leap=needsJump(a,b)
+        local leap=knownGap or needsJump(a,b)
         local function clear(p,q)
             return not cast(p+up*.65,q-p) and not cast(p+up*4.4,q-p)
         end
@@ -987,6 +987,114 @@ local function parkourPath(run,origin,goal)
     local platforms=islandRoute(run,origin,goal,edge,reach)
     if not valid(run) or not parkour then return end
     if platforms then return platforms end
+    -- A whole-route search can reject a good first jump because a later
+    -- platform is missing. Probe from foot level rather than from overhead.
+    -- Each ray measures a continuous runway, empty interval and landing.
+    local function nextLanding()
+        local delta=flat(goal-origin)
+        local length=delta.Magnitude
+        if run.item.steps or length<4 or length>155 or math.abs(goal.Y-origin.Y)>18 then return end
+        local forward=delta.Unit
+        local side=Vector3.new(-forward.Z,0,forward.X)
+        local chosen,score,nearest,reason
+        local function floor(p)
+            local hit=cast(p+up*2.25,up*(-4.5))
+            if hit and hit.Normal.Y>.72 then return hit.Position end
+        end
+        local function safe(a,b)
+            if math.abs(a.Y-b.Y)>.75 or cast(a+up*1.4,b-a) or cast(a+up*4.2,b-a) then return false end
+            local n=math.ceil((a-b).Magnitude/.38)
+            for i=1,n-1 do
+                local p=a+(b-a)*(i/n)
+                local q=floor(p)
+                if not q or math.abs(q.Y-p.Y)>.75 then return false end
+            end
+            return true
+        end
+        local function boundary(inside,outside)
+            for _=1,6 do
+                local middle=(inside+outside)*.5
+                local hit=floor(middle)
+                if hit and math.abs(hit.Y-inside.Y)<.65 then inside=hit else outside=middle end
+            end
+            return inside
+        end
+        local function consider(dir,last,empty,prev,first)
+            local a=boundary(last,empty)
+            local b=boundary(first,prev)
+            local gap=flat(b-a).Magnitude
+            local dy=b.Y-a.Y
+            local disc=v*v-2*g*dy
+            local range=disc>=0 and speed*(v+math.sqrt(disc))/g or 0
+            local function reject(why)
+                if not nearest or gap<nearest then
+                    nearest=gap
+                    reason=why
+                end
+            end
+            if gap<.18 or flat(b-goal).Magnitude>length-1 then return end
+            if gap+.2>range*.994 then
+                reject(string.format("Gap %.2f > usable %.2f",gap,math.max(0,range*.994-.2)))
+                return
+            end
+            local running=gap+1.25>range*.91
+            local lip=floor(a-dir*(running and .1 or .48))
+            local touch=floor(b+dir*(running and .1 or .55))
+            local land=floor(b+dir*1.55)
+            local cross=Vector3.new(-dir.Z,0,dir.X)*.5
+            if not lip or not touch or not land or not floor(land+cross) or not floor(land-cross)
+                or not safe(touch,land) or cast(land+up*.12,up*4.55) then
+                reject("Landing too narrow") return
+            end
+            if edge(lip,touch,true,true)~="jump" then reject("Jump arc blocked") return end
+            local plan={}
+            local at=origin
+            if running then
+                local back=floor(lip-dir*2.6)
+                if not back or not safe(origin,back) or not safe(back,lip) then
+                    reject("Run-up blocked") return
+                end
+                if (origin-back).Magnitude>.2 then table.insert(plan,{p=back}) end
+                at=back
+            end
+            if not safe(at,lip) then reject("Launch blocked") return end
+            if (at-lip).Magnitude>.12 then table.insert(plan,{p=lip,takeoff=true,runup=running}) end
+            table.insert(plan,{p=land,jump=true})
+            local cost=flat(land-goal).Magnitude+gap*.6+(running and 2 or 0)
+            if not score or cost<score then
+                chosen,score=plan,cost
+                plan.gap=gap
+            end
+        end
+        say("Measuring the next jump")
+        for i=0,40 do
+            if i%3==0 then Run.Heartbeat:Wait() end
+            if not valid(run) or not parkour then return end
+            local angle=math.rad(math.ceil(i/2)*4)*(i%2==0 and 1 or -1)
+            local dir=forward*math.cos(angle)+side*math.sin(angle)
+            local last,empty,prev=origin,nil,nil
+            for k=1,math.min(80,math.ceil((length+3)/.45)) do
+                local p=origin+dir*(k*.45)
+                local hit=floor(p)
+                if hit and empty then
+                    consider(dir,last,empty,prev,hit)
+                    break
+                elseif hit then
+                    if math.abs(hit.Y-last.Y)>.75 then break end
+                    last=hit
+                else
+                    empty=empty or p
+                    prev=p
+                    if (prev-empty).Magnitude>reach+3 then break end
+                end
+            end
+        end
+        run.probeIssue=reason or "No forward landing in scan"
+        return chosen
+    end
+    local hop=nextLanding()
+    if not valid(run) or not parkour then return end
+    if hop then return hop end
     local function key(p)
         return math.floor(p.X/1.1+.5).."/"..math.floor(p.Y+.5).."/"..math.floor(p.Z/1.1+.5)
     end
@@ -1037,6 +1145,7 @@ local function parkourPath(run,origin,goal)
 end
 local function traverse(run,target,goal)
     say("Finding platforms  ·  "..run.label)
+    run.probeIssue=nil
     run.islandCount=nil
     run.closestGap=nil
     run.parkourIssue=nil
@@ -1047,6 +1156,8 @@ local function traverse(run,target,goal)
         local distance=flat(goal-feet(run.root)).Magnitude
         if distance>155 then
             run.parkourIssue="Approach blocked · "..math.ceil(distance).." studs left"
+        elseif run.probeIssue then
+            run.parkourIssue=run.probeIssue
         elseif run.islandCount then
             local v,g=motion(run.h)
             if run.closestGap then
@@ -1064,6 +1175,9 @@ local function traverse(run,target,goal)
         return not now or (now-goal).Magnitude>2 or not parkour
     end
     for i,step in ipairs(steps) do
+        if steps.gap then
+            run.label=string.format("Gap %.2f studs",steps.gap)
+        end
         say((step.jump and "Jump" or step.takeoff and "Approach" or "Walk").."  ·  "..i.."/"..#steps)
         local ok,why=steer(run,step.p,step.jump,changed,true,false,nil,step.takeoff,
             not step.jump and steps[i+1] and steps[i+1].takeoff,step.runup)
@@ -1338,10 +1452,20 @@ local function navigate(run,target,precise,canDetour)
             if not goal then return false,"Target unavailable" end
             launchAt=feet(run.root)
         end
-        if traverse(run,target,goal) then return true end
-        if valid(run) and parkour and (feet(run.root)-launchAt).Magnitude>1.5 then
+        local label=run.label
+        for _=1,(run.item.steps and 2 or 10) do
+            local arrived=traverse(run,target,goal)
+            run.label=label
+            if arrived then return true end
+            if not valid(run) or not parkour then break end
             brake()
-            if onFloor(run) and traverse(run,target,goal) then return true end
+            if not onFloor(run) or not valid(run) then break end
+            local at=feet(run.root)
+            if (at-launchAt).Magnitude<1.5 then break end
+            local updated=resolve(target)
+            if not updated then return false,"Target unavailable" end
+            if not run.item.steps and flat(updated-at).Magnitude>=flat(goal-launchAt).Magnitude-.5 then break end
+            goal,launchAt=updated,at
         end
     end
     if not valid(run) then return false,"Cancelled" end
