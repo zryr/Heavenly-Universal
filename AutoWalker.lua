@@ -67,6 +67,11 @@ local function listen(event, fn)
 end
 local list, selected, last = {}, nil, nil
 local mode, auto, delay = "Single", false, 2
+local options={delayMax=2,autoRetry=true,keepTrying=true,drift=30,hop=10}
+local function respawnDelay()
+    if delay>=options.delayMax then return delay end
+    return math.random(delay,options.delayMax)
+end
 local human, chance = false, 15
 local parkour,autoStand,tweenOn,tweenSpeed,topPick=true,true,true,22,false
 local current, pending, paused, recording, picking, marker
@@ -204,7 +209,7 @@ local body = make("ScrollingFrame",panel,{BackgroundTransparency=1,BorderSizePix
 local controls=make("Frame",panel,{BackgroundTransparency=1,Position=UDim2.fromOffset(7,93),Size=dim(1,-14,0,84)})
 local prefs=make("ScrollingFrame",panel,{BackgroundTransparency=1,BorderSizePixel=0,
     Position=body.Position,Size=body.Size,ScrollBarThickness=3,ScrollBarImageColor3=sky,
-    CanvasSize=UDim2.fromOffset(0,655),ScrollingDirection=Enum.ScrollingDirection.Y,Visible=false})
+    CanvasSize=UDim2.fromOffset(0,935),ScrollingDirection=Enum.ScrollingDirection.Y,Visible=false})
 local routesTab,optionsTab
 local function showOptions(show)
     body.Visible=not show
@@ -334,7 +339,55 @@ local function needsJump(a,b)
     end
     return false
 end
-local function steer(run,pos,jump,check,precise,climb)
+-- Only round corners or vary a stride when the entire strip has support.
+local function openFloor(a,b,width,headroom)
+    local d=flat(b-a)
+    local length=d.Magnitude
+    if length<.15 or length>30 or math.abs(b.Y-a.Y)>.65 then return false end
+    local side=Vector3.new(-d.Z,0,d.X).Unit
+    local count=math.ceil(length/.8)
+    for lane=-1,1 do
+        local line=a+side*(width*lane)
+        if cast(line+up*1.2,b-a) or cast(line+up*4.2,b-a) then return false end
+        for i=0,count do
+            local p=line+(b-a)*(i/count)
+            local f=cast(p+up*.7,up*(-1.4))
+            if not f or f.Normal.Y<.84 or (headroom and cast(p+up*.25,up*headroom)) then return false end
+        end
+    end
+    return true
+end
+
+local function variation(run,a,b)
+    if not human or run.via or run.retrying or os.clock()<(run.nextVariation or 0) then return end
+    local d=flat(b-a)
+    local length=d.Magnitude
+    if length<8 then return end
+    local v,g,rise=motion(run.h)
+    local hop=length>2*v/g*run.h.WalkSpeed+4 and v>0 and math.random(100)<=options.hop
+    local drift=math.random(100)<=options.drift
+    if not hop and not drift then return end
+    if not openFloor(a,b,drift and 2 or 1.2,hop and rise+5.5 or 5) then return end
+    run.nextVariation=os.clock()+2.5
+    return {start=a,axis=d.Unit,length=length,hop=hop,
+        side=Vector3.new(-d.Z,0,d.X).Unit*(drift and (math.random(2)==1 and -.85 or .85) or 0)}
+end
+
+local function safeFinish(root,pos)
+    -- A valid touchdown may be several studs from the recording's center.
+    -- Only walk the remainder if both points share a continuous floor.
+    local a=feet(root)
+    local d=pos-a
+    if d.Magnitude>8 or math.abs(d.Y)>1.2 or cast(a+up*1.2,d) then return false end
+    local n=math.max(1,math.ceil(d.Magnitude/.32))
+    for i=1,n do
+        local f=cast(a+d*(i/n)+up*.8,up*(-1.6))
+        if not f or f.Normal.Y<.64 then return false end
+    end
+    return true
+end
+
+local function steer(run,pos,jump,check,precise,climb,style)
     if not valid(run) then return false,"Cancelled" end
     local root,h=run.root,run.h
     local startTime,progress,best=os.clock(),os.clock(),math.huge
@@ -353,6 +406,20 @@ local function steer(run,pos,jump,check,precise,climb)
         local floor=grounded(h)
         local tolerance=precise and .42 or 1.3
         local height=pos.Y-root.Position.Y
+        if style and human and not jump then
+            local along=flat(root.Position-style.start):Dot(style.axis)
+            local f=math.clamp((along+2)/style.length,0,1)
+            local arc=math.sin(f*math.pi)^2
+            if distance>2 and options.drift>0 then
+                local goal=style.start+style.axis*(f*style.length)+style.side*arc
+                delta=flat(goal-root.Position)
+            end
+            if style.hop and options.hop>0 and along>=1 and floor then
+                style.hop=false
+                local v,g=motion(h)
+                if distance>2*v/g*h.WalkSpeed+1.4 then launch(h) end
+            end
+        end
         if climb and height>-.8 then
             local ascent=delta+up*math.max(1,height+2.5)
             direction=ascent.Unit
@@ -381,7 +448,9 @@ local function steer(run,pos,jump,check,precise,climb)
                 say("Jump  ·  "..run.label)
             end
         elseif jump and airborne and floor and precise and (distance>2 or math.abs(feet(root).Y-pos.Y)>1.75) then
-            return false,"Missed landing"
+            if not safeFinish(root,pos) then return false,"Missed landing" end
+            jump=false
+            progress=now
         end
         if distance<best-.15 then best,progress=distance,now end
         if not jump and not climb and parkour and floor and now-progress>.5 and distance>.9 then
@@ -401,9 +470,10 @@ local function islandRoute(run,origin,goal,edge,reach)
     if length<9 or length>155 or math.abs(goal.Y-origin.Y)>18 then return end
     local forward=span.Unit
     local side=Vector3.new(-forward.Z,0,forward.X)
-    local cols=math.ceil(length/1.5)
+    local fine=run.retrying and length<=105
+    local cols=math.ceil(length/(fine and 1.08 or 1.5))
     local pitch=length/cols
-    local width=math.ceil(math.clamp(length*.42,13,25)/pitch)
+    local width=math.ceil(math.clamp(length*.48,16,fine and 30 or 25)/pitch)
     local stride=2*width+3
     local top=math.max(origin.Y,goal.Y)+10
     local depth=top-math.min(origin.Y,goal.Y)+10
@@ -427,6 +497,10 @@ local function islandRoute(run,origin,goal,edge,reach)
             if not alive(1) then return end
             local q=origin+forward*(pitch*i)+side*(pitch*j)
             local hit=cast(Vector3.new(q.X,top,q.Z),up*(-depth))
+            if j==0 and (i==0 or i==cols) then
+                local at=i==0 and origin or goal
+                hit=cast(at+up*.8,up*(-1.6)) or hit
+            end
             if hit and hit.Normal.Y>.67 then
                 local id=i*stride+j
                 local node={p=hit.Position,id=id}
@@ -484,7 +558,7 @@ local function islandRoute(run,origin,goal,edge,reach)
         return true
     end
     local function room(p,dir)
-        local cross=Vector3.new(-dir.Z,0,dir.X)*.52
+        local cross=Vector3.new(-dir.Z,0,dir.X)*(fine and .38 or .52)
         return support(p+cross) and support(p-cross) and not cast(p+up*.1,up*4.6)
     end
     local start=first.group
@@ -533,14 +607,14 @@ local function islandRoute(run,origin,goal,edge,reach)
         for dest,pool in pairs(pairsByGroup) do
             table.sort(pool,function(a,b) return a.score<b.score end)
             local accepted=0
-            for i=1,math.min(14,#pool) do
+            for i=1,math.min(fine and 28 or 14,#pool) do
                 if not alive(52) then return end
                 local pair=pool[i]
                 local delta=flat(pair.b-pair.a)
                 if delta.Magnitude>.5 then
                     local dir=delta.Unit
-                    local lip=inward(pair.a,dir,pair.b.Y-pair.a.Y>1.3 and 1.15 or .55)
-                    local land=inward(pair.b,dir*(-1),.96)
+                    local lip=inward(pair.a,dir,pair.b.Y-pair.a.Y>1.3 and 1.15 or (fine and .32 or .55))
+                    local land=inward(pair.b,dir*(-1),fine and .59 or .96)
                     local gap=flat(land-lip).Magnitude
                     local cost=src.cost+(lip-src.at).Magnitude+gap*1.5+4
                     if (not dest.cost or cost<dest.cost) and gap>1 and room(lip,dir) and room(land,dir)
@@ -805,7 +879,6 @@ local function navigate(run,target,precise,canDetour)
     run.seat=target.seat
     for attempt=1,3 do
         if not valid(run) then return false,"Cancelled" end
-        brake()
         if not onFloor(run) then return false,"Need ground or seat release" end
         if intended(run) then return true end
         if target==run.via and (not human or chance==0 or not target.enabled or not table.find(list,target)) then
@@ -821,6 +894,14 @@ local function navigate(run,target,precise,canDetour)
             if reached then return true end
             if not valid(run) then return false,"Cancelled" end
         end
+        -- Recorded flat legs don't need a new yielding path request for every sample.
+        if attempt==1 and run.item.steps and not target.seat and not run.via
+            and openFloor(here,goal,.65,5) then
+            local style=run.styleAllowed and variation(run,here,goal)
+            local ok,msg=steer(run,goal,false,nil,precise,false,style)
+            if ok or not valid(run) then return ok,msg end
+        end
+        brake()
         local path = PF:CreatePath({AgentCanJump=true,AgentCanClimb=true,WaypointSpacing=4})
         local ok = pcall(function() path:ComputeAsync(run.root.Position,goal) end)
         if not valid(run) then path:Destroy() return false,"Cancelled" end
@@ -834,8 +915,20 @@ local function navigate(run,target,precise,canDetour)
                     or (target==run.via and (not human or chance==0 or not target.enabled or not table.find(list,target)))
             end
             local reached = false
-            for n=2,#pts do
-                index = n
+            local n=2
+            while n<=#pts do
+                index=n
+                -- Compress clear stretches, but keep the midpoint for a possible side trip.
+                local last=n
+                local mid=math.max(2,math.ceil(#pts/2))
+                local limit=human and canDetour and not run.tried and n<=mid and mid or #pts
+                while last<math.min(n+5,limit) and pts[last].Action==Enum.PathWaypointAction.Walk
+                    and pts[last+1].Action==Enum.PathWaypointAction.Walk
+                    and pts[last].Label~="Climb" and pts[last+1].Label~="Climb" do
+                    last=last+1
+                end
+                local anchor=feet(run.root)
+                if last>n and openFloor(anchor,pts[last].Position,.75,5) then n=last end
                 local node = pts[n]
                 local climb = node.Label=="Climb"
                 local gap=parkour and not climb and grounded(run.h) and needsJump(feet(run.root),node.Position)
@@ -848,12 +941,16 @@ local function navigate(run,target,precise,canDetour)
                 end
                 run.progress = n.."/"..#pts
                 say(run.label.."  ·  "..run.progress)
-                reached,reason = steer(run,node.Position,jump,changed,precise and n==#pts,climb)
+                local style=not jump and not climb and not target.seat and not run.item.steps
+                    and (n==#pts or pts[n+1].Action==Enum.PathWaypointAction.Walk)
+                    and variation(run,anchor,node.Position)
+                reached,reason = steer(run,node.Position,jump,changed,precise and n==#pts,climb,style)
                 if intended(run) then break end
                 if not reached then break end
                 if canDetour and n>=math.ceil(#pts/2) and n<#pts and not jump and not climb
                     and pts[n+1].Action==Enum.PathWaypointAction.Walk
                     and tryDetour(run,resolve(run.item) or goal) then break end
+                n=n+1
             end
             run.block:Disconnect()
             run.block=nil
@@ -956,20 +1053,24 @@ local function travel(run)
         run.label=(item.reverse and "Reverse · " or "")..item.name.."  "..run.index.."/"..#steps
         say(run.label)
         local ok,msg
+        run.styleAllowed=false
         if step.jump then
-            ok,msg=navigate(run,{pos=step.from},true,false)
-            if ok then
-                ok,msg=steer(run,step.pos,true,nil,true)
-                if valid(run) then
-                    brake()
-                    if not ok then ok,msg=navigate(run,step,true,false) end
-                end
+            local at=feet(run.root)
+            if run.retrying and (at-step.pos).Magnitude<(at-step.from).Magnitude and safeFinish(run.root,step.pos) then
+                ok,msg=steer(run,step.pos,false,nil,true)
+            elseif (run.retries or 0)>=2 and run.retries%2==0 then
+                -- Re-scan from the actual landing instead of using a stale recorded launch forever.
+                ok,msg=navigate(run,step,true,false)
+            else
+                ok,msg=navigate(run,{pos=step.from},true,false)
+                if ok then ok,msg=steer(run,step.pos,true,nil,true) end
             end
         else
             local following=steps[run.index+1]
             local safe=not step.takeoff and not step.seat and not (following and following.jump)
             local middle=run.index>=math.max(2,math.ceil(#steps/2))
             local exact=step.takeoff or (following and following.jump) or run.index==#steps
+            run.styleAllowed=safe and not step.wait and run.index>1 and not steps[run.index-1].jump
             ok,msg=walkLeg(run,step,exact,middle and safe)
             if ok and safe and middle and following and tryDetour(run,steps[#steps].pos) then
                 ok,msg=walkLeg(run,step,true,false)
@@ -977,7 +1078,9 @@ local function travel(run)
         end
         if not ok then return false,msg end
         if not valid(run) then return false,"Cancelled" end
-        if not (steps[run.index+1] and steps[run.index+1].jump and not step.wait) then brake() end
+        if step.wait or step.seat or run.index==#steps then brake() end
+        run.retrying=false
+        run.retries=0
         sitAt(run,step.seat)
         if step.wait then
             local untilTime=os.clock()+step.wait
@@ -1022,7 +1125,22 @@ start = function(item,resume)
     say("Planning  ·  "..item.name)
     redraw()
     task.spawn(function()
-        local success,ok,reason=pcall(travel,run)
+        local success,ok,reason
+        while valid(run) do
+            success,ok,reason=pcall(travel,run)
+            if not success or ok or not valid(run) or not options.autoRetry then break end
+            run.retries=(run.retries or 0)+1
+            if run.retries>3 and not options.keepTrying then break end
+            brake()
+            local seconds=({1,2,4,10,20,40})[run.retries] or 60
+            local untilTime=os.clock()+seconds
+            run.retrying=true
+            while valid(run) and options.autoRetry and (run.retries<=3 or options.keepTrying) and os.clock()<untilTime do
+                say((reason or "Blocked").." · Retry "..run.retries.." in "..math.ceil(untilTime-os.clock()).."s")
+                if not waitFor(run,.1) then break end
+            end
+            if not options.autoRetry or (run.retries>3 and not options.keepTrying) then break end
+        end
         if current~=run then return end
         cancelRun()
         if not success then warn("Heavenly Walker",ok) reason="Planner error" end
@@ -1240,8 +1358,9 @@ local function heading(text,y)
     title.TextSize=11
 end
 heading("TRAVEL",0)
-heading("AFTER RESPAWN",274)
-heading("ROUTE VARIATION",449)
+heading("RECOVERY",274)
+heading("AFTER RESPAWN",437)
+heading("ROUTE VARIATION",666)
 local function toggleTween()
     tweenOn=not tweenOn
     if not tweenOn and current and current.tween then pause() end
@@ -1256,12 +1375,20 @@ local showStand=switch(prefs,"Auto stand","Leave unplanned seats",205,function()
     autoStand=not autoStand
     refresh()
 end)
-local modeButton=button(prefs,"",0,357,1,function()
+local showRetry=switch(prefs,"Auto retry","Retry failed steps after 1, 2 and 4 seconds",304,function()
+    options.autoRetry=not options.autoRetry
+    refresh()
+end)
+local showKeep=switch(prefs,"Keep trying","Slow down to one retry per minute",370,function()
+    options.keepTrying=not options.keepTrying
+    refresh()
+end)
+local modeButton=button(prefs,"",0,518,1,function()
     mode=({Single="In order",["In order"]="Random",Random="Single"})[mode]
     last=nil
     refresh()
 end)
-local showRespawn=switch(prefs,"Run after respawn",nil,305,function()
+local showRespawn=switch(prefs,"Run after respawn",nil,468,function()
     auto=not auto
     if not auto and pending then pending=nil say("Start cancelled") end
     refresh()
@@ -1273,14 +1400,23 @@ local function stepper(y,title,adjust)
     return titleLabel
 end
 local speedLabel=stepper(94,"Tween speed",function(d) tweenSpeed=math.clamp(tweenSpeed+2*d,6,60) end)
-local delayLabel=stepper(402,"Delay",function(d) delay=math.clamp(delay+d,0,30) end)
-local showHuman=switch(prefs,"Human Mode","Allow a short detour",478,function()
+local delayLabel=stepper(564,"Minimum",function(d)
+    delay=math.clamp(delay+d,0,120)
+    options.delayMax=math.max(delay,options.delayMax)
+end)
+local maxLabel=stepper(611,"Maximum",function(d)
+    options.delayMax=math.clamp(options.delayMax+d,0,120)
+    delay=math.min(delay,options.delayMax)
+end)
+local showHuman=switch(prefs,"Human Mode","Vary movement on open ground",695,function()
     human=not human
-    reportHuman(human and "One chance per walk · add nearby points" or "Detours off")
+    reportHuman(human and "One chance per walk · add nearby points" or "Movement variation off")
     refresh()
 end)
-local chanceLabel=stepper(544,"Chance",function(d) chance=math.clamp(chance+d*5,0,100) end)
-humanInfo=label(prefs,humanStatus,9,588,-18,52)
+local chanceLabel=stepper(756,"Chance",function(d) chance=math.clamp(chance+d*5,0,100) end)
+local driftLabel=stepper(801,"Drift",function(d) options.drift=math.clamp(options.drift+5*d,0,100) end)
+local hopLabel=stepper(846,"Hops",function(d) options.hop=math.clamp(options.hop+5*d,0,100) end)
+humanInfo=label(prefs,humanStatus,9,886,-18,46)
 humanInfo.TextWrapped=true
 humanInfo.TextColor3=subtle
 humanInfo.TextSize=12
@@ -1355,7 +1491,12 @@ refresh=function()
     picker.Text=picking and "Cancel pick" or "Pick target"
     active(picker,picking)
     modeButton.Text="Playback   ·   "..mode
-    delayLabel.Text="Start delay   "..delay.."s"
+    showRetry(options.autoRetry)
+    showKeep(options.keepTrying)
+    delayLabel.Text="Min delay   "..delay.."s"
+    maxLabel.Text="Max delay   "..options.delayMax.."s"
+    driftLabel.Text="Side drift   "..options.drift.."%"
+    hopLabel.Text="Extra jumps   "..options.hop.."%"
     chanceLabel.Text="Detour chance  "..chance.."%"
     chanceLabel.TextColor3=human and white or subtle
     remove.Text=confirm and confirm==selected and "Sure?" or "Delete"
@@ -1414,7 +1555,7 @@ end
 local function spawned(char)
     resetCharacter()
     if not auto then say("Ready") return end
-    local ticket={}
+    local ticket={delay=respawnDelay()}
     pending=ticket
     task.spawn(function()
         local readyAt
@@ -1423,7 +1564,7 @@ local function spawned(char)
             local h=rig()
             if h and (grounded(h) or (autoStand and seated(h))) then
                 readyAt=readyAt or os.clock()
-                local left=math.ceil(readyAt+delay-os.clock())
+                local left=math.ceil(readyAt+ticket.delay-os.clock())
                 if left<=0 then
                     pending=nil
                     start(choose(list,mode,selected,last,math.random))
