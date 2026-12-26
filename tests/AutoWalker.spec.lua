@@ -201,8 +201,10 @@ check(status.Text:match('Arrived'),'replan on block')
 start(b) tick(5) input.InputBegan:Fire({KeyCode='W'},false) tick(40)
 check(status.Text=='Manual control' and not current,'manual override')
 local countBefore=pf.computes
+ground=function() end -- No observed landing for either planner.
 parkour=false tweenOn=false pf.fail=true start(c.enabled and c or b) tick(65)
 check(paused and pf.computes==countBefore+2,'bounded retries')
+ground=function() return 0 end
 pf.fail=false parkour=true tweenOn=true
 auto=true delay=2
 spawned(char) tick(12) stop('cancel') tick(60)
@@ -798,18 +800,23 @@ local function suite()
  tick(80)
  check(status.Text:match("Arrived") and jumps==2,"missed jump retries from takeoff")
  reset()
+ ground=function(x) if x<2 then return 0 end end
  parkour=false pf.fail=true start(point) tick(15)
  check(current and current.retrying,"no path queues retry")
+ ground=function() return 0 end
  pf.fail=false tick(160)
  check(status.Text:match("Arrived"),"temporary planner failure recovers")
  reset()
+ ground=function(x) if x<2 then return 0 end end
  parkour=false pf.fail=true start(point) tick(20)
  stop("cancel retry") tick(150)
  check(not current and not paused and status.Text=="cancel retry","Stop cancels delayed retry")
  reset()
+ ground=function(x) if x<2 then return 0 end end
  parkour=false pf.fail=true options.keepTrying=false start(point) tick(240)
  check(paused and not current,"bounded mode pauses after three retries")
  reset()
+ ground=function(x) if x<2 then return 0 end end
  parkour=false pf.fail=true start(point) tick(4000)
  check(current and current.retries>=7 and current.retries<12 and #tasks==1,"persistent backoff has one worker")
  reset()
@@ -856,8 +863,8 @@ local function suite()
     check(not current and not paused and play.Text=="Start","folded Stop resets action")
     fold.Activated:Fire()
     root.Position=up*3 pf.computes=0
-    tabs[3].button.Activated:Fire()
-    check(recovery.Visible and not prefs.Visible and not body.Visible,"dedicated respawn tab")
+    V.open("Respawn")
+    check(recovery.Visible and not prefs.Visible and not body.Visible,"dedicated respawn settings")
     local function inputDelay(text)
         delayUI.field.Text=text
         delayUI.field.FocusLost:Fire()
@@ -1225,6 +1232,7 @@ local function suite()
     -- Backoff, death recovery and explicit Stop cannot start a root tween.
     reset()
     local before=tweenCount
+    ground=function(x) if x<2 then return 0 end end
     local unreachable=point(30)
     parkour=false tweenOn=false pf.fail=true options.autoRetry=true
     start(unreachable) tick(16)
@@ -1264,4 +1272,675 @@ local function suite()
     cleanup()
 end
 suite()
+]====])
+
+extra("Mobile controls, profile actions and onboarding",[====[
+local function suite()
+    local function check(ok,label)
+        assert(ok,label.." / "..status.Text)
+        print("OK",label)
+    end
+    -- Record controls as the shipped page factory builds them. Reuse its real
+    -- Activated handlers rather than duplicating the profile/navigation code.
+    local makeObject,items=Instance.new,{}
+    Instance.new=function(class)
+        local o=makeObject(class)
+        o.kind=class
+        items[#items+1]=o
+        return o
+    end
+    V.extra.ClearAllChildren=function() items={} end
+    local function find(key)
+        for _,o in ipairs(items) do
+            if o.Parent==V.extra and (o.Text==key or o.Name==key or o.PlaceholderText==key) then return o end
+        end
+        error("Missing "..key.." on "..V.page.." / "..status.Text)
+    end
+    local function press(key) find(key).Activated:Fire() end
+    check(V.page=="Guide" and not V.db.guided and not current,"first run is a passive tour")
+    V.open("Guide")
+    press("Next tip") press("Next tip") press("Open Routes")
+    check(V.page=="Routes" and body.Visible and V.db.guided and not current and #list==0,"complete guide without starting or creating routes")
+    activity.menu.Activated:Fire() press("Help & quick tour") press("Replay quick tour")
+    press("Skip tour")
+    check(V.page=="Routes" and not current and not pending,"replay and skip guide")
+    activity.save.Activated:Fire()
+    check(selected and header.Text==selected.name and activity.peek.Visible,"save here updates fixed destination and Preview")
+    for i,name in ipairs({"Routes","Follow","Motion","Profiles"}) do
+        tabs[i].button.Activated:Fire()
+        for j,t in ipairs(tabs) do assert(t.line.Visible==(j==i)) end
+        check(V.page==name and play.Text=="Start" and not current,"open "..name.." without starting")
+    end
+    tabs[3].button.Activated:Fire()
+    humanRow.Activated:Fire() activity.pc.Activated:Fire()
+    check(human and V.settings.style=="PC" and prefs.Visible,"Human Mode style selection")
+    activity.advanced.Activated:Fire()
+    check(V.page=="Variation" and V.extra.Visible,"advanced movement reachable")
+    activity.map.Activated:Fire() press("Show live path") press("Distance bands")
+    check(V.settings.livePath and not V.settings.pathBand and not current,"live path settings without navigation")
+    tabs[4].button.Activated:Fire()
+    find("Name for a new profile").Text="Road"
+    press("Save as")
+    check(V.active and V.active==V.profile and not V.unsaved() and status.Text:find("On device"),"Save as via Profiles")
+    local first=V.active
+    press("Autoload")
+    check(V.db.auto==first,"autoload targets selected profile")
+    tabs[3].button.Activated:Fire() activity.mobile.Activated:Fire()
+    tabs[4].button.Activated:Fire()
+    check(V.unsaved() and find("Unsaved changes   •   On device"),"manual edits visible")
+    failWrite=true
+    press("Update") press("Update")
+    check(V.unsaved() and status.Text:find("verify"),"failed Update shows error and keeps edits")
+    failWrite=false
+    press("Update") press("Update")
+    check(not V.unsaved() and V.active==first,"confirm Update persists workspace")
+    press("Export / Import") press("Export")
+    local raw=find("Profile JSON").Text
+    find("New profile name for import").Text="Imported"
+    press("Import")
+    check(#raw>0 and V.profile~=first and V.active==first and #V.db.profiles==2,"Import stages a new profile without loading")
+    local imported=V.profile
+    press("Load") press("Load")
+    check(V.active==imported and V.settings.style=="Mobile" and V.settings.livePath and not V.settings.pathBand and not current,"Load updates runtime controls without travel")
+    press("Autoload") press("Delete") press("Delete")
+    check(not V.active and not V.db.auto and #V.db.profiles==1,"deleting loaded profile clears autoload")
+    local friend={Name="Alex",DisplayName="Test player",UserId=789}
+    services.Players.GetPlayers=function() return {pl,friend} end
+    tabs[2].button.Activated:Fire() press("Choose a player") press("Friends only")
+    press("            Test player   @Alex") press("Continuous") press("Random range")
+    check(V.settings.user==789 and V.settings.varied and V.continuous and not current,"player, mode and spacing select without starting")
+    play.Activated:Fire()
+    check(current and current.owner.kind=="follow" and current.owner.continuous and play.Text=="Stop","header Start follows selected player")
+    fold.Activated:Fire()
+    check(not V.extra.Visible and not controls.Visible and play.Text=="Stop","fold hides scroll target while keeping Stop")
+    play.Activated:Fire() fold.Activated:Fire()
+    press("Once") press("Fixed distance")
+    play.Activated:Fire()
+    check(current and current.owner.kind=="follow" and not current.owner.continuous and not V.settings.varied,"Once with fixed distance")
+    play.Activated:Fire() tick(3)
+    tabs[1].button.Activated:Fire()
+    for _,size in ipairs({{320,568},{568,290},{768,1024},{1366,768}}) do
+        gui.AbsoluteSize={X=size[1],Y=size[2]}
+        V.settings.scale=100 resize()
+        local touch={UserInputType="Touch",Position=Vector3.new(9,10,0)}
+        grip.InputBegan:Fire(touch)
+        touch.Position=Vector3.new(9999,9999,0)
+        input.InputChanged:Fire(touch)
+        input.InputEnded:Fire(touch)
+        check(not drag and play.Size.Y.Offset*V.scale.Scale>=40 and
+            panel.Position.X.Offset+panel.Size.X.Offset*V.scale.Scale<=size[1]+.01 and
+            panel.Position.Y.Offset+panel.Size.Y.Offset*V.scale.Scale<=size[2]+.01 and
+            panel.Size.Y.Offset-196>=76,"drag bounds and action height "..size[1].."x"..size[2])
+    end
+    V.settings.livePath=false
+    add({pos=Vector3.new(40,0,0)})
+    play.Activated:Fire() tick(2)
+    input.GetFocusedTextBox=function() return V.search end
+    input.InputBegan:Fire({KeyCode="W"},false)
+    check(current,"typing W in search keeps route active")
+    input.GetFocusedTextBox=function() return nil end
+    local function swipe(parent)
+        guiParent.GetGuiObjectsAtPosition=function()
+            return {{IsDescendantOf=function(_,v) return v==parent end}}
+        end
+        local touch={UserInputType="Touch",Position=Vector3.new(30,650,0)}
+        input.InputBegan:Fire(touch,true)
+        touch.Position=Vector3.new(85,650,0)
+        input.InputChanged:Fire(touch)
+        input.InputEnded:Fire(touch)
+    end
+    swipe(panel)
+    check(current,"panel scroll leaves navigation alone")
+    swipe(V.overlay)
+    check(not current and status.Text=="Manual control","non-interactive overlay never blocks thumbstick override")
+    local previous=V.execute
+    local attempts=0
+    V.execute=function()
+        attempts=attempts+1
+        if attempts==1 then return false,"No safe crossing" end
+        return true
+    end
+    options.autoRetry=true
+    play.Activated:Fire() tick(2)
+    check(current and pauseButton.Text=="Retry now" and play.Text=="Stop","retry countdown offers immediate action")
+    pauseButton.Activated:Fire() tick(6)
+    check(not current and attempts==2 and status.Text:match("Arrived"),"retry now bypasses countdown once")
+    V.execute=previous
+    cleanup()
+end
+suite()
+]====])
+
+execute("Connected two-bridge routes",[====[
+local function bridges()
+    options.autoRetry=false
+    human,tweenOn,parkour,pf.fail=false,false,true,true
+    local ray,create=workspace.Raycast,pf.CreatePath
+    local function trial(length,mirror,reverse,width,angle,fault)
+        stop("Clear") tick(3) list={}
+        local c,s=math.cos(angle),math.sin(angle)
+        local function localPoint(x,z) return x*c+z*s,mirror*(z*c-x*s) end
+        local function world(x,z) return Vector3.new(x*c-mirror*z*s,0,x*s+mirror*z*c) end
+        local origin,goal=world(0,0),world(length,0)
+        if reverse then origin,goal=goal,origin end
+        local removed=fault=="Removed"
+        local function region(x,z)
+            if x>=-17 and x<=16 and z>=-18 and z<=12 then return "A" end
+            if math.abs(x+9.17)<=width*.5 and z>=12 and z<=63 then return "B" end
+            if x>=-24 and x<=18 and z>=63 and z<=90 then return "C" end
+            if not removed and x>=18 and x<=length-18 and math.abs(z-76.93)<=width*.5 then return "D" end
+            if x>=length-18 and x<=length+18 and z>=-18 and z<=94 then return "E" end
+        end
+        local calls=0
+        workspace.Raycast=function(self,p,d)
+            calls=calls+1
+            local x,z=localPoint(p.X,p.Z)
+            if fault=="Ceiling" and x>66 and x<76 and z>=70 and z<=85 and p.Y<=4 and p.Y+d.Y>=4 then
+                return {Position=p+up*(4-p.Y),Normal=up*(-1)}
+            end
+            return ray(self,p,d)
+        end
+        ground=function(x,z) if region(localPoint(x,z)) then return 0 end end
+        pf.CreatePath=fault=="No service" and function() error("No path service") end or create
+        jumps,air=0,0
+        parkour=fault~="Walk only"
+        pf.fail=fault~="Stale mesh"
+        root.AssemblyLinearVelocity=Vector3.zero
+        root.Position=origin+up*3
+        local item={name="Two bridges",pos=goal}
+        add(item)
+        if fault=="Stale mesh" then
+            V.settings.livePath=true
+            V.previewPath()
+            tick(80)
+            local preview=V.idlePlan
+            assert(preview and preview.done and preview.plan and preview.plan.bridge and
+                (root.Position-origin-up*3).Magnitude<.01,"preview trusted stale navmesh")
+            V.settings.livePath=false
+            V.clearPath()
+        end
+        if fault=="Planner" then
+            local result,done
+            task.spawn(function()
+                result=V.walkNetwork({root=root,h=hum},origin,goal,function() return true end)
+                done=true
+            end)
+            for _=1,65 do tick(1) if done then break end end
+            assert(done and result and result.bridge and calls<20400,"bounded planner failed")
+            local prior=origin
+            for _,step in ipairs(result) do
+                assert(not step.jump and V.walkStrip(prior,step.p,.68),"incomplete bridge plan")
+                prior=step.p
+            end
+            assert((prior-goal).Magnitude<.01 and flat(root.Position-origin).Magnitude==0,"planner moved avatar")
+            return
+        end
+        start(item)
+        if fault=="Cancel" then
+            tick(14)
+            assert(current and current.phase=="Checking connected floor","planner must yield")
+            stop("Cancel bridge")
+            local alt={name="Short",pos=world(4,0)}
+            add(alt) start(alt) tick(70)
+            assert(not current and status.Text:match("Arrived") and (feet(root)-alt.pos).Magnitude<1.6,"stale planner resumed")
+            return
+        end
+        local firstMove,history,maxDist=0,"",0
+        local velocity=Vector3.zero
+        for i=1,900 do
+            local old=root.Position
+            tick(1)
+            -- Point avatar at 20 Hz with 120 studs/s² acceleration and inertia.
+            local delta=hum.dir*16-velocity
+            velocity=velocity+(delta.Magnitude>6 and delta.Unit*6 or delta)
+            root.Position=old+velocity*.05
+            root.AssemblyLinearVelocity=velocity
+            local p=root.Position
+            local x,z=localPoint(p.X,p.Z)
+            local part=assert(region(x,z),string.format("Walked into void at %.2f %.2f",x,z))
+            if part~=history:sub(-1) then history=history..part end
+            if fault=="Removed live" and part=="C" then removed=true end
+            if firstMove==0 and (p-up*3-origin).Magnitude>.1 then firstMove=i end
+            maxDist=math.max(maxDist,flat(p-goal).Magnitude)
+            if not current then break end
+        end
+        if removed or width<1 or fault=="Ceiling" then
+            if fault=="Removed live" then assert(history=="ABC","failed before removal") end
+            assert(not history:find("D") and not status.Text:match("Arrived"),status.Text)
+        else
+            assert(history==(reverse and "EDCBA" or "ABCDE") and status.Text:match("Arrived"),
+                string.format("%s %s dist=%d width=%.1f mirror=%d angle=%.2f fault=%s",history,status.Text,length,width,mirror,angle,tostring(fault)))
+            if not reverse then assert(maxDist>length+4,"no initial detour") end
+        end
+        assert(jumps==0 and tweenCount==0 and not current,"unnecessary jump, tween or unbounded search")
+        return calls,firstMove
+    end
+    local worst,delay,total=0,0,0
+    for _,length in ipairs({144,190}) do
+        for _,mirror in ipairs({-1,1}) do
+            for _,reverse in ipairs({false,true}) do
+                for _,width in ipairs({2.4,6}) do
+                    for _,angle in ipairs({0,.37}) do
+                        local n,t=trial(length,mirror,reverse,width,angle)
+                        worst,delay,total=math.max(worst,n),math.max(delay,t),total+1
+                    end
+                end
+            end
+        end
+    end
+    print("BRIDGE RESULTS",total,"max rays",worst,"latest moving frame",delay)
+    trial(144,1,false,.7,0,"Thin")
+    trial(191,1,false,4,0,"Removed")
+    trial(189,-1,false,4,0,"Ceiling")
+    trial(190,1,false,4,0,"No service")
+    trial(190,1,false,4,0,"Walk only")
+    trial(190,1,false,4,0,"Stale mesh")
+    trial(190,1,false,4,0,"Removed live")
+    trial(190,1,false,2.1,.37,"Planner")
+    trial(190,1,false,4,0,"Cancel")
+    print("OK","bridge planner, missing or stale navmesh, live removal, overhead block, cancellation and walk-only")
+    cleanup()
+end
+bridges()
+]====])
+execute("Follow traces",[====[
+local function followTraces()
+    local friendRoot={Position=Vector3.zero,Parent=char}
+    local friendHum={Health=100}
+    local friendChar={FindFirstChild=function() return friendRoot end,FindFirstChildOfClass=function() return friendHum end}
+    local friend={Name="Moving",DisplayName="Target",Character=friendChar,UserId=998}
+    services.Players.GetPlayers=function() return {pl,friend} end
+    local function reset(continuous)
+        stop("reset") tick(3)
+        root.Position=up*3
+        options.autoRetry=false
+        start({kind="follow",enabled=true,user=998,name="Trace",continuous=continuous})
+    end
+    local function trace(name,path)
+        reset(true)
+        local began,stopped=false,false
+        local stops,closest,before,settled=0,math.huge,pf.computes,0
+        for i=1,260 do
+            friendRoot.Position=path((i-1)*.05)+up*3
+            tick(1)
+            local d=flat(friendRoot.Position-root.Position).Magnitude
+            local still=hum.dir.Magnitude<.05
+            if began and still and not stopped and d>10 then stops=stops+1 end
+            if not still then began=true end
+            if i>215 and not still then settled=settled+1 end
+            stopped=still
+            closest=math.min(d,closest)
+        end
+        print(string.format("Follow %s: %d closing stops, %d path requests, %.2f studs inside desired, %d moving frames after settling",
+            name,stops,pf.computes-before,math.max(0,7-closest),settled))
+        assert(current,"Follow ended early")
+        assert(stops==0 and pf.computes==before and settled==0 and closest>6.5,name.." tracking regressed")
+        assert(math.abs(flat(friendRoot.Position-root.Position).Magnitude-7)<3.85,name.." missed its band")
+    end
+    trace("stationary",function() return Vector3.new(32,0,0) end)
+    trace("running",function(t) return Vector3.new(30+12*math.min(t,6),0,0) end)
+    trace("turn",function(t) return Vector3.new(30+12*math.min(t,2),0,12*math.clamp(t-2,0,3)) end)
+    trace("stop-go",function(t) return Vector3.new(24+12*(math.min(t,1.5)+math.clamp(t-3,0,2)),0,0) end)
+    trace("boundary",function(t) return Vector3.new(t<3 and 24 or 26.8+.25*math.sin(12*t),0,0) end)
+    reset(false)
+    for i=1,150 do
+        friendRoot.Position=Vector3.new(22+i*.45,3,0)
+        tick(1)
+        if not current then break end
+    end
+    assert(not current and status.Text:match("Arrived") and (friendRoot.Position-root.Position).Magnitude<=10,
+        "Once must catch a moving target")
+    local finished=root.Position
+    friendRoot.Position=Vector3.new(110,3,30)
+    tick(20)
+    assert(not current and (root.Position-finished).Magnitude==0,"Once resumed on its own")
+    friendRoot.Position=Vector3.new(1,3,0)
+    reset(false) tick(25)
+    assert(not current and root.Position.X < -4,"Once did not step back from a close start")
+
+    local rolls,random=0,math.random
+    math.random=function(a,b)
+        if a then return random(a,b) end
+        rolls=rolls+1
+        return rolls%2==1 and .25 or .75
+    end
+    V.settings.varied=true V.settings.nearMin=4 V.settings.nearMax=12
+    friendRoot.Position=Vector3.new(36,3,0)
+    reset(false) tick(7)
+    assert(current and current.followRadius==6,"Once range")
+    pause() tick(3)
+    start(paused.item,paused) tick(6)
+    assert(current and current.followRadius==6 and rolls==1,"Pause changed the sample")
+    friendHum.Health=0 tick(15)
+    assert(current and current.phase=="Waiting for player" and hum.dir.Magnitude==0,"Wait through death")
+    friendHum.Health=100 tick(75)
+    assert(not current and status.Text:match("Arrived") and rolls==1,"Once changed its sample")
+    reset(true) tick(80)
+    assert(current and current.followRadius==10 and rolls==2,"Continuous per-start sample")
+    friendRoot.Position=Vector3.new(63,3,-4) tick(70)
+    assert(current and current.followRadius==10 and rolls==2 and root.Position.X>50,"Resume without resampling")
+    options.delayEnabled=false
+    hum.Health=0 tick(2) hum.Health=100 tick(8)
+    assert(current and current.followRadius==10 and rolls==2,"Local respawn changed the sample")
+    input.InputBegan:Fire({KeyCode="W"},false) tick(6)
+    assert(not current and not pending and status.Text=="Manual control","Manual control releases Follow")
+    math.random=random V.settings.varied=false
+
+    local routine={id=V.uid(),enabled=true,name="Follow then wait",kind="routine",count=1,steps={
+        {kind="follow",user=998,enabled=true,continuous=true,delay="0s"},
+        {kind="wait",enabled=true,delay="1s"}}}
+    V.routines={routine}
+    start(routine) tick(5)
+    assert(current and current.followCenter,"Follow missing from routine")
+    activity.nextButton.Activated:Fire() tick(6)
+    assert(current and current.cursor==2 and not current.followCenter and hum.dir.Magnitude==0,"Skip leaked steering")
+    tick(25)
+    assert(not current and status.Text:match("Arrived"),"Routine failed to finish")
+
+    -- No navmesh. A wall, void or elevated floor separates players even
+    -- though their horizontal distance exactly equals the preferred radius.
+    local ray=workspace.Raycast
+    pf.fail=true parkour=false tweenOn=true
+    for _,barrier in ipairs({"wall","drop","floor"}) do
+        function workspace:Raycast(p,d)
+            if barrier=="wall" and (p.X-3)*(p.X+d.X-3)<=0 and d.X~=0 then
+                return {Position=p+d*((3-p.X)/d.X),Normal=Vector3.new(-1,0,0)}
+            end
+            return ray(self,p,d)
+        end
+        ground=function(x)
+            if barrier=="drop" and x>=1.5 and x<=5.5 then return nil end
+            if barrier=="floor" and x>3 then return 12 end
+            return 0
+        end
+        friendRoot.Position=Vector3.new(7,barrier=="floor" and 15 or 3,0)
+        reset(false)
+        for i=1,270 do
+            tick(1)
+            assert(root.Position.X<1.5 and not status.Text:match("Arrived"),barrier.." was treated as reachable")
+            if not current then break end
+        end
+        stop("Block test") tick(5)
+    end
+    workspace.Raycast=ray
+    ground=function() return 0 end
+    pf.fail=false
+    -- Radial backup would step over this drop. Pick supported side footing.
+    ground=function(x) if x> -1.3 then return 0 end end
+    friendRoot.Position=Vector3.new(1,3,0)
+    reset(false) tick(115)
+    assert(not current and status.Text:match("Arrived") and root.Position.X> -1.3 and
+        (friendRoot.Position-root.Position).Magnitude>4,"Missing safe alternate footing")
+    assert(tweenCount==0 and jumps==0,"Follow used a tween or an unnecessary jump")
+    stop("Trace complete")
+end
+followTraces()
+]====])
+execute("Human steering measurements",[====[
+local function humanTraces()
+    local point={pos=Vector3.new(180,0,0)}
+    add(point)
+    local function trial(style,fps,hazard)
+        local dt=1/fps
+        stop("reset") tick(4)
+        root.Position=up*3
+        hum.dir=Vector3.zero
+        human=style~="Off"
+        V.settings.style=style
+        chance=0
+        options.drift=100
+        options.hop=0
+        local seed=179
+        math.random=function(a,b)
+            seed=seed*16807%2147483647
+            local n=seed/2147483647
+            if not a then return n end
+            if not b then b,a=a,1 end
+            return a+math.floor(n*(1+b-a))
+        end
+        ground=function(x,z)
+            if not hazard or x<60 or x>124 or math.abs(z)<=1.05 then return 0 end
+        end
+        start(point)
+        local peak,turns,last,hazardPeak,sharp=0,0,0,0,0
+        local prev=0
+        for i=1,16*fps do
+            now=now+dt
+            for k=#tasks,1,-1 do
+                local ok,msg=coroutine.resume(tasks[k])
+                assert(ok,msg)
+                if coroutine.status(tasks[k])=="dead" then table.remove(tasks,k) end
+            end
+            rs.render(dt)
+            root.Position=root.Position+hum.dir*(16*dt)
+            rs.Heartbeat:Fire(dt)
+            local x,z=root.Position.X,math.abs(root.Position.Z)
+            peak=math.max(peak,z)
+            if hazard and x>=60 and x<=124 then hazardPeak=math.max(hazardPeak,z) end
+            assert(ground(x,root.Position.Z),"Human Mode left the supported strip")
+            if math.abs(hum.dir.Z)>.075 then
+                if hum.dir.Z*last<0 then turns=turns+1 end
+                last=hum.dir.Z
+            end
+            sharp=math.max(sharp,math.abs(hum.dir.Z-prev))
+            prev=hum.dir.Z
+            if not current then break end
+        end
+        assert(status.Text:match("Arrived") and not current and root.Position.X>178,"Human trial: "..status.Text)
+        print(string.format("Human %s %d Hz%s: %.2f peak, %d changes, %.2f max change/frame, %.2f narrow peak",
+            style,fps,hazard and " beam" or "",peak,turns,sharp,hazardPeak))
+        return peak,turns,hazardPeak,sharp
+    end
+    for _,fps in ipairs({20,60,120}) do
+        local off=trial("Off",fps)
+        local mobile,smooth,_,soft=trial("Mobile",fps)
+        local pc,snappy,_,hard=trial("PC",fps)
+        assert(off==0 and mobile>2.4 and mobile<3.2 and pc>1.6 and pc<2.2,"Style amplitude")
+        assert(smooth>=5 and snappy>=smooth+5 and snappy<24 and soft<.2 and hard>soft,"Style timing")
+    end
+    for _,style in ipairs({"Mobile","PC"}) do
+        local peak,_,beam=trial(style,30,true)
+        assert(peak>1.5 and beam<.2 and jumps==0,"Steering did not recede near a beam")
+    end
+end
+humanTraces()
+]====])
+
+extra("Nearby players and weighted route picks",[====[
+local function nearbyTest()
+    local function spot(x)
+        local r={pos=Vector3.new(x,0,0)}
+        add(r)
+        return r
+    end
+    local a,b,c=spot(30),spot(60),spot(90)
+    local function visitor(x,y,dead)
+        local r={Position=Vector3.new(x,y or 3,0),Parent=char}
+        return {root=r,Character={FindFirstChild=function() return r end,
+            FindFirstChildOfClass=function() return {Health=dead and 0 or 100} end}}
+    end
+    local other=visitor(55)
+    local visitors={pl,other,visitor(88),visitor(92),visitor(31,3,true),visitor(30,11),{Name="Unspawned"}}
+    Players.GetPlayers=function() return visitors end
+    local s=V.settings
+    s.peopleRadius=5
+    assert(V.nearCount(a)==0 and V.nearCount(b)==1 and V.nearCount(c)==2,"radius, self, dead, floors")
+    s.peopleRule,s.peopleMin="Exactly",1
+    assert(V.chooseNext("In order",a)==b and V.chooseNext("Random")==b)
+    start(c) tick(2) assert(not current and root.Position.X==0)
+    s.peopleRule,s.peopleMax="At most",1
+    assert(V.chooseNext("In order",b)==a and V.chooseNext("Single")==nil)
+    s.peopleRule="At least"
+    assert(V.chooseNext("In order",c)==b)
+    s.peopleRule="Range"
+    assert(V.chooseNext("Random")==b)
+    V.groups={{id=V.uid(),name="Pairs",items={c.id,b.id,a.id},shuffle=false}}
+    assert(V.chooseNext("Random")==b,"group includes excluded stop")
+    s.peopleRule="Any"
+    local options={{a.id},{c.id}}
+    for _,bias in ipairs({"More","Fewer"}) do
+        s.peopleBias=bias
+        local count=0
+        for i=1,100 do
+            if V.drawSpot(options,V.population(),function() return (i-.5)/100 end)==1 then count=count+1 end
+        end
+        assert(count==(bias=="More" and 20 or 80),"4x roulette changed")
+    end
+    s.peopleRule,s.peopleLabels="Exactly",true
+    V.open("Nearby players") tick(5)
+    V.profileAction("Save as","Counts")
+    s.peopleRule="Any"
+    V.profileAction("Load")
+    assert(V.settings.peopleRule=="Exactly" and V.settings.peopleRadius==5 and V.settings.peopleBias=="Fewer")
+    start(list[2]) tick(8) assert(current)
+    other.root.Position=Vector3.new(30,3,0)
+    tick(7)
+    assert(not current and hum.dir.Magnitude==0 and root.Position.X<25,"new limit did not stop walker")
+    print("OK","crowd limits, group ordering, 4x weights, profile and changes during travel")
+    cleanup()
+end
+nearbyTest()
+]====])
+
+extra("RNG RollAttacks shutdown recovery",[====[
+local function reconnectTest()
+    local notifications=signal()
+    local code,calls,fetches=288,{},0
+    local service={TeleportInitFailed=signal()}
+    services.TeleportService=service
+    services.GuiService={GetErrorCode=function() return {Value=code} end,ErrorMessageChanged=notifications}
+    function service:Teleport(place,who)
+        assert(place==game.PlaceId and who==player)
+        table.insert(calls,"match")
+    end
+    function service:TeleportToPlaceInstance(place,id,who)
+        assert(place==game.PlaceId and who==player)
+        table.insert(calls,id)
+    end
+    local other="00000000-0000-0000-0000-000000000002"
+    game.JobId="00000000-0000-0000-0000-000000000001"
+    function game:HttpGet(url)
+        fetches=fetches+1
+        assert(url:find("119338513416973/servers/Public"))
+        return json:JSONEncode({data={{id=game.JobId,playing=1,maxPlayers=10},
+            {id="00000000-0000-0000-0000-000000000003",playing=10,maxPlayers=10},
+            {id=other,playing=2,maxPlayers=10}}})
+    end
+    V.initReconnect()
+    assert(not V.rng and #notifications.callbacks==0)
+    game.GameId,game.PlaceId=10768634654,119338513416973
+    services.GuiService=nil V.initReconnect()
+    assert(V.rng and not V.shutdownSignal)
+    services.GuiService={GetErrorCode=function() return {Value=code} end,ErrorMessageChanged=notifications}
+    V.initReconnect()
+    V.open("Server shutdown")
+    notifications:Fire() tick(70)
+    assert(not V.rejoining and #calls==0)
+    V.settings.shutdown="Server hop"
+    for _,n in ipairs({267,277,278,285,287}) do code=n notifications:Fire() end
+    assert(not V.rejoining)
+    code=288
+    notifications:Fire() notifications:Fire()
+    assert(V.rejoining and play.Text=="Stop")
+    play.Activated:Fire() tick(80)
+    assert(#calls==0 and fetches==0,"Stop did not cancel countdown")
+    notifications:Fire() notifications:Fire() tick(75)
+    assert(#calls==1 and calls[1]==other and fetches==1,"hop duplicated or wrong server")
+    service.TeleportInitFailed:Fire(player,"Full","Busy",game.PlaceId)
+    tick(80)
+    assert(#calls==2 and calls[2]=="match")
+    stop("cancel")
+    V.settings.shutdown="Rejoin" code=274 notifications:Fire() tick(80)
+    assert(#calls==3 and calls[3]=="match" and fetches==1)
+    service.TeleportInitFailed:Fire(player,nil,nil,game.PlaceId)
+    cleanup() tick(160)
+    assert(#calls==3,"shutdown retry after cleanup")
+    print("OK","RNG only, off by default, ignores kicks, cancellable hop, rejoin, failure and cleanup")
+end
+reconnectTest()
+]====])
+
+execute("Live plan rendering and movement parity",[====[
+local function previewTest()
+    local function has(text)
+        for _,t in ipairs(V.source or {}) do if t.label and t.label:find(text) then return true end end
+    end
+    local cam={WorldToScreenPoint=function(_,p) return Vector3.new(60+p.X*3,150+p.Z,1),true end}
+    workspace.CurrentCamera=cam
+    V.settings.markers="Off"
+    local item={pos=Vector3.new(100,0,0)}
+    add(item)
+    human=true chance=0 options.hop=0 options.drift=100
+    local function trial(show)
+        local samples,seed,draws={},179,0
+        root.Position=up*3
+        V.settings.livePath=show
+        math.random=function(a,b)
+            seed=seed*16807%2147483647 draws=draws+1
+            local n=seed/2147483647
+            if not a then return n end
+            if not b then b,a=a,1 end
+            return a+math.floor(n*(1+b-a))
+        end
+        if show then
+            V.previewPath() tick(12)
+            assert(V.idlePlan and V.idlePlan.done and #V.idlePlan.plan>1 and has("Goal"))
+            assert(not current and not V.camera and not next(V.learned) and draws==0 and root.Position.X==0)
+        end
+        start(item)
+        local drift=false
+        for i=1,220 do
+            tick(1)
+            samples[i]=root.Position
+            if has("Drift") then drift=true end
+            assert(#V.pool<=96)
+            if not current then break end
+        end
+        assert(status.Text:match("Arrived") and (not show or drift))
+        tick(8)
+        assert(not V.idlePlan and #V.source==0,"stale after arrival")
+        return samples,draws
+    end
+    local off,offDraws=trial(false)
+    local on,onDraws=trial(true)
+    assert(#off==#on and offDraws==onDraws)
+    for i,p in ipairs(off) do assert((on[i]-p).Magnitude<.00001,"overlay changed motion") end
+    local leap={steps={{pos=Vector3.new(100,0,0),takeoff=true},{pos=Vector3.new(106,0,0),jump=true,from=Vector3.new(100,0,0)}}}
+    add(leap) tick(14)
+    assert(has("Lift") and has("Land"),"missing recording")
+    V.settings.pathJumps=false tick(5) assert(not has("Lift") and not has("Land"))
+    V.settings.livePath=false tick(7)
+    assert(not V.idlePlan and #V.source==0)
+    for _,p in ipairs(V.pool) do assert(not p.tag.Visible and not p.line.Visible) end
+    V.settings.livePath=true pf.fail=true selected=item root.Position=up*3
+    ground=function(x) if x<=120 or x>=185 then return 0 end end
+    local partial={pos=Vector3.new(190,0,0)}
+    add(partial)
+    V.previewPath() tick(120)
+    assert(V.idlePlan and V.idlePlan.done and V.idlePlan.partial and has("Partial"),"missing partial approach")
+    for _,t in ipairs(V.source) do assert(t.p.X<=120 or not t.link,"false line across unknown gap") end
+    ground=function() return 0 end
+    selected=item
+    local targetRoot={Position=Vector3.new(30,3,0),Parent=char}
+    local friend={Name="Test",UserId=99,Character={FindFirstChild=function() return targetRoot end,
+        FindFirstChildOfClass=function() return {Health=100} end}}
+    Players.GetPlayers=function() return {pl,friend} end
+    start({name="Trace",kind="follow",user=99,enabled=true,continuous=true})
+    tick(12)
+    assert(has("7.0 ± 3.0") and #V.source>=45 and #V.source<=96,"missing follow bands")
+    V.settings.nearby=1 targetRoot.Position=Vector3.new(40,3,0)
+    tick(6)
+    assert(has("7.0 ± 1.0") and current.followCenter.X==40,"band not updated")
+    V.settings.pathBand=false tick(6)
+    assert(#V.source<10,"bands still visible")
+    stop("Reset") tick(3) root.Position=up*3
+    V.previewPath() tick(1) stop("cancel") tick(12)
+    assert(not V.idlePlan and #tasks==0 and #V.source==0)
+    V.previewPath() tick(2) pl.CharacterRemoving:Fire(char) tick(8)
+    assert(not V.idlePlan and #tasks==0)
+    cleanup()
+    assert(not V.source and #V.pool==0)
+    print("OK","live path preview, drift, frame parity, jump layers and cancellation")
+end
+previewTest()
 ]====])

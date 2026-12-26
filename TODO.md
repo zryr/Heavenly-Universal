@@ -1,12 +1,23 @@
 # Heavenly Universal | Future work
 
-The active milestone covers Percentage Speed Boost, Auto Walker and the controls they need. Everything below is deferred. These are design and research notes for Roblox experiences where the developer controls the gameplay. No external script was executed.
+The active milestone covers Percentage Speed Boost, Auto Walker and the controls they need. Broader feature ideas remain deferred. These are design and research notes for Roblox experiences where the developer controls the gameplay. No upstream scripts were executed.
+
+## Auto Walker V2 follow-up
+
+- [x] Implement the two-bridge search, moving-player Follow, Mobile and PC steering, live plans, filtered destinations and the task-based UI in the standalone client. Exercise them offline with both Lua and Luau.
+- [x] Verify fresh-process profile restoration, failure recovery, delayed learning and manual transfer with JSON files and simulated host services.
+- [x] Add opt-in shutdown recovery to Auto Walker only in RNG RollAttacks. Keep wider rollout deferred.
+- [x] Import complete pinned WindUI and Sirius file trees and verify paths, modes and blob IDs. See [reference notes](References/README.md).
+- [ ] Ask Sirius upstream whether Corridon Capital's newer source header is covered by the repository MIT grant. Update the pin only after clarification. Review individual icon licenses before considering the separately pinned WindUI icon submodule.
+- [ ] Run the [live checklist](AutoWalker.md#live-checks-still-needed) in Studio and on devices. Measure bridge frame times and avatar contacts, assess follow motion across network latency and verify narrow-screen touch controls.
+- [ ] On a supported host, test local profile files across a full client restart and observe a real RNG RollAttacks maintenance event. Confirm the new server ID, manual reload and inactive autoload state.
 
 ## 1. Heavenly UI
 
 - [ ] Keep the Heavenly Universal product name. Give the reusable controls their own HeavenlyUI folder in the same repository. Start with a theme, window, tabs, sections, toggle, precise slider, list editor and status banner. Add broader components only when another feature needs them.
-- [ ] Keep the original dark panels and blue accent. Use a compact bar when minimized, with the current route and a visible Stop action. Let users dock it away from their thumbstick and jump button. Remember its position separately for portrait and landscape. Add a reset position action.
-- [ ] Add search across settings, favorites, remappable shortcuts, reduced motion, high contrast, per-profile settings and a reset dialog. Restore preferences without automatically starting actions.
+- [x] Keep the original dark panels and blue accent in Auto Walker. Keep the destination and Stop accessible while folded. Add reduced motion, saved preferences and layout reset.
+- [ ] Add docking and remember the position separately for portrait and landscape.
+- [ ] Add settings search, favorites, remappable shortcuts, high contrast and a reset dialog to the future shared UI.
 - [ ] Check small Android screens, iPad landscape, mouse and keyboard. Verify a scroll gesture never reorders a route unless it begins on the drag handle.
 
 ### Long-press menu for every toggle
