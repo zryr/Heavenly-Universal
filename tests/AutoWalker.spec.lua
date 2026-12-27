@@ -199,17 +199,18 @@ check(not current and status.Text=='abort','cancel pending path')
 start(a) tick(4) pf.current.Blocked:Fire(20) tick(80)
 check(status.Text:match('Arrived'),'replan on block')
 start(b) tick(5) input.InputBegan:Fire({KeyCode='W'},false) tick(40)
-check(status.Text=='Manual control' and not current,'manual override')
+check(paused and paused.item==b and status.Text:match('Paused') and not current,'manual override preserves progress')
 local countBefore=pf.computes
 ground=function() end -- No observed landing for either planner.
 parkour=false tweenOn=false pf.fail=true start(c.enabled and c or b) tick(65)
 check(paused and pf.computes==countBefore+2,'bounded retries')
 ground=function() return 0 end
 pf.fail=false parkour=true tweenOn=true
+stop("reset")
 auto=true delay=2
-spawned(char) tick(12) stop('cancel') tick(60)
+spawnState.arm(selected) resetCharacter(char) spawned(char) tick(12) stop('cancel') tick(60)
 check(not pending and not current and status.Text=='cancel','cancel countdown')
-spawned(char) tick(60)
+spawnState.arm(selected) resetCharacter(char) spawned(char) tick(60)
 check(pf.computes==countBefore+3,'one respawn')
 stop("done")
 local course={name="Jump",steps={{pos=feet(root)},{jump=true,from=feet(root),pos=feet(root)+Vector3.new(6,0,0)}},enabled=true}
@@ -246,7 +247,8 @@ local function reset()
 end
 reset()
 hum.reject=1 pf.jump=true
-start(a) tick(150)
+ground=function(x) if x<=1.5 or x>=3.25 then return 0 end end
+start(a) tick(250)
 check(hum.attempts>=2 and status.Text:match("Arrived"),"retry rejected jump")
 reset()
 start(a) tick(10) hum.Sit=true hum.SeatPart={} tick(140)
@@ -514,6 +516,42 @@ local function courseTest()
  end
  print('COURSE RESULTS',hits,total)
  assert(hits==total, 'parkour simulation failed')
+ -- Compare a selected platform with the same gap as a recording. The
+ -- recorded lift is too early, or contact was sampled just off the lip.
+ local count=0
+ for _,fps in ipairs({20,30,45,60,90,120}) do
+    for _,sampled in ipairs({{1,12},{4.35,10.25}}) do
+       stop("recorded gap") tick(2)
+       list={} dt=1/fps vx=0 vy=0 midair=false
+       root.Position=up*3 hum.FloorMaterial="Grass"
+       ground=function(x,z) if x<=4 or x>=10.4 then return 0 end end
+       options.autoRetry=false tweenOn=false pf.fail=true jumps=0
+       local a,b=Vector3.new(sampled[1],0,0),Vector3.new(sampled[2],0,0)
+       local item={name="Recorded gap",steps={{pos=Vector3.zero},{pos=a,takeoff=true},
+           {pos=b,jump=true,from=a,wait=.15},{pos=Vector3.new(16,0,0)}}}
+       add(item) start(item)
+       for _=1,fps*10 do
+           update()
+           if not current or root.Position.Y< -8 then break end
+       end
+       assert(status.Text:match("Arrived") and jumps==1 and math.abs(root.Position.X-16)<1.6
+           and item.steps[3].pos==b and item.steps[3].from==a and tweenCount==0,
+           string.format("Recorded gap miss at %d Hz from %.2f to %.2f, x=%.2f jumps=%d %s",fps,a.X,b.X,root.Position.X,jumps,status.Text))
+       count=count+1
+    end
+ end
+ print("RECORDED GAP RESULTS",count)
+ local rec={steps={{pos=Vector3.zero}},root=root,last=Vector3.new(3.6,0,0),began=now}
+ root.Position=Vector3.new(4.35,3.2,0)
+ root.AssemblyLinearVelocity=Vector3.new(16,45,0)
+ hum.FloorMaterial="Grass"
+ sample(rec)
+ assert(rec.jumped and rec.last.X==3.6,"late FloorMaterial moved the saved takeoff into the gap")
+ root.AssemblyLinearVelocity=Vector3.zero
+ root.Position=Vector3.new(11,3,0)
+ sample(rec)
+ assert(#rec.steps==3 and rec.steps[3].jump and rec.steps[3].from.X==3.6 and rec.steps[3].pos.X==11,
+     "recorded launch did not use last grounded contact")
 end
 courseTest()
 ]====])
@@ -818,7 +856,7 @@ local function suite()
  reset()
  ground=function(x) if x<2 then return 0 end end
  parkour=false pf.fail=true start(point) tick(4000)
- check(current and current.retries>=7 and current.retries<12 and #tasks==1,"persistent backoff has one worker")
+ check(current and current.retries>=23 and current.retries<=31 and #tasks==1,"persistent backoff has one worker with bounded 8s delay")
  reset()
  mode="Single" auto=true selected=point
  delay=2 options.delayMax=5
@@ -829,7 +867,7 @@ local function suite()
     unique[sampled]=true
  end
  check(unique[2] and unique[5],"delay range includes both limits")
- spawned(char)
+ spawnState.arm(point) resetCharacter(char) spawned(char)
  local ticket=pending
  tick(15)
  check(pending==ticket and ticket.delay>=2 and ticket.delay<=5,"one delay sampled for this spawn")
@@ -838,6 +876,210 @@ local function suite()
  delay=0 options.delayMax=0
  check(respawnDelay()==0,"equal endpoints give a fixed delay")
  cleanup()
+end
+suite()
+]====])
+execute("Heavenly Macro lifecycle",[====[
+local function suite()
+    local function check(test,label)
+        assert(test,label.." / "..status.Text)
+        print("OK",label)
+    end
+    local a={name="First",pos=Vector3.new(15,0,0)}
+    local b={name="Next",pos=Vector3.new(50,0,0)}
+    add(a) add(b)
+    local s=V.settings
+    local function steer() input.InputBegan:Fire({KeyCode="W"},false) end
+    local function reset()
+        stop("Clear") hum.Health=100 root.Position=up*3 hum.dir=Vector3.zero
+        hum.FloorMaterial="Grass" air=0 hum.Sit=false
+        auto=false mode="Single" human=false
+        a.rules,b.rules=nil,nil
+        s.manual="Pause" s.switchRoutes=false s.deathBoost="Off"
+        options.delayEnabled=true delay=2 options.delayMax=2
+        tick(3)
+    end
+    check(s.manual=="Pause" and not s.switchRoutes and s.stuckFirst=="Off","safe recovery defaults")
+    start(b) tick(8) steer() tick(3)
+    check(paused and paused.item==b and play.Text=="Stop" and pauseButton.Text=="Resume","manual steering pauses by default")
+    pauseButton.Activated:Fire() tick(3)
+    V.setRule(b,"manual","Ignore")
+    steer() tick(3)
+    check(current and current.owner==b,"per-point ignore keeps walking")
+    V.setRule(b,"manual","Stop")
+    steer() tick(3)
+    check(not (current or pending or paused or V.armed) and play.Text=="Start","per-point Stop ends the macro")
+    reset()
+    auto=true mode="In order" start(a) tick(45)
+    check(not current and V.armed and V.armed.item==a and subtitle.Text:match("RESPAWN") and play.Text=="Stop","arrival keeps respawn visible")
+    fold.Activated:Fire()
+    pl.CharacterAdded:Fire(char) tick(5)
+    check(V.armed and not pending and play.Text=="Stop","duplicate spawn cannot trigger armed playback")
+    hum.Health=0 tick(1)
+    pl.CharacterRemoving:Fire(char)
+    check(pending and pending.item==b and #spawnState.deaths==1,"armed death picks next exactly once")
+    hum.Health=100 root.Position=up*3 pl.CharacterAdded:Fire(char) tick(15)
+    steer() tick(70)
+    check(not current and not pending and paused and paused.waitLeft<2 and paused.waitLeft>1,"pause freezes respawn countdown")
+    pauseButton.Activated:Fire() tick(12)
+    check(pending and not current,"resume honors remaining wait")
+    tick(20)
+    check(current and current.owner==b,"resumed countdown launches selected route")
+    tick(100)
+    check(V.armed and play.Text=="Stop","folded header remains armed after next arrival")
+    play.Activated:Fire() pl.CharacterRemoving:Fire(char) pl.CharacterAdded:Fire(char) tick(80)
+    check(auto and not (V.armed or pending or current) and play.Text=="Start","Stop disarms future idle spawns without editing preferences")
+    fold.Activated:Fire()
+    reset()
+    auto=true mode="Single"
+    V.setRule(a,"recovery","Next route")
+    start(a) tick(40)
+    hum.Health=0 tick(2)
+    check(pending and pending.item==b,"armed death honors point recovery over Single")
+    reset()
+    auto=true mode="Single"
+    V.setRule(a,"recovery","Random route")
+    start(a) tick(40)
+    pl.CharacterRemoving:Fire(char) pl.CharacterAdded:Fire(char)
+    check(pending and pending.item==b,"armed death honors random recovery over Single")
+    reset()
+    s.switchRoutes=true s.switchTime="5s-8s"
+    V.setRule(a,"switchTime","2s") V.setRule(b,"switchRoutes",false)
+    start(a) tick(10)
+    check(current and not current.switchAt,"timer excludes travel time")
+    tick(20)
+    check(V.armed and V.armed.switchAt>now and V.armed.switchAt-now<=2 and subtitle.Text:match("NEXT"),"point interval overrides global range")
+    local left=V.armed.switchAt-now
+    pauseButton.Activated:Fire() tick(80)
+    check(paused and not current and not V.armed,"paused timer never dispatches")
+    pauseButton.Activated:Fire()
+    check(math.abs(V.armed.switchAt-now-left)<.01,"timer resumes with remaining duration")
+    tick(45)
+    check(current and current.owner==b,"arrival timer advances Single in order")
+    tick(100)
+    check(not current and not V.armed and play.Text=="Start","per-point switch off ends macro")
+    reset()
+    human=true s.idle=true s.idleTime="3s" s.switchRoutes=true s.switchTime="1s"
+    start(a) tick(30)
+    check(current and current.phase=="Idle" and current.switchAt,"Human idle keeps arrival timer")
+    tick(25)
+    check(current and current.owner==b,"timer interrupts cancellable idle")
+    s.idle=false
+    reset()
+    delay=10 options.delayMax=10 s.deathCount=2 s.deathBoost="Percent" s.deathPercent=60
+    s.deathWindow=5
+    V.setRule(a,"recovery","Next route")
+    start(a) tick(2)
+    hum.Health=0 tick(3)
+    check(pending and pending.delay==10 and pending.item==b,"first death uses normal delay and per-point policy")
+    hum.Health=100 tick(3) hum.Health=0 tick(3)
+    pl.CharacterRemoving:Fire(char)
+    check(#spawnState.deaths==2 and pending.delay==4,"death during countdown applies percentage once")
+    hum.Health=100 pl.CharacterAdded:Fire(char) tick(2)
+    s.deathBoost="Seconds" s.deathCut=8 hum.Health=0 tick(2)
+    check(pending.delay==2,"fixed reduction works")
+    hum.Health=100 tick(3) s.deathBoost="Immediate" hum.Health=0 tick(2)
+    check(pending.delay==0,"immediate restart still waits for a live character")
+    hum.Health=100 tick(3)
+    check(current and current.owner==b,"accelerated restart reuses queued route")
+    tick(105)
+    spawnState.death()
+    check(spawnState.delay({baseDelay=10})==10,"old deaths expire outside the configured window")
+    reset()
+    local previous=V.execute
+    V.execute=function(run) if run.item==a then return false,"Blocked" end return true end
+    local actions={}
+    function guiParent:FindFirstChild(name)
+        if name=="HeavenlyMacroRecovery" then return {
+            IsA=function(_,k) return k=="BindableFunction" end,
+            Invoke=function(_,action,id,count)
+                if id==a.id and count==1 then actions[#actions+1]=action end
+                return false
+            end,
+        } end
+    end
+    s.stuckAfter=1 s.stuckFirst="Reset" s.stuckSecond="Void" s.stuckThird="Next route"
+    start(a) tick(15)
+    check(table.concat(actions,",")=="Reset,Void" and selected==b and status.Text:match("Arrived"),"ordered fallback skips unavailable actions")
+    guiParent.FindFirstChild=function() end
+    start(a) tick(5)
+    check(hum.Health==0 and pending and pending.item==a and #spawnState.deaths==1,"explicit reset enters normal recovery once")
+    reset()
+    local function opponent(x,team,health)
+        local c={Parent=workspace}
+        local h={Health=health}
+        local r={Parent=c,Position=Vector3.new(x,3,0)}
+        function c:FindFirstChild() return r end
+        function c:FindFirstChildOfClass() return h end
+        return {Character=c,Team=team}
+    end
+    pl.Team="Blue"
+    local roster={pl,opponent(8,"Blue",100),opponent(6,"Red",0),opponent(40,"Red",100),opponent(18,"Red",100)}
+    function services.Players:GetPlayers() return roster end
+    s.stuckFirst,s.stuckSecond,s.stuckThird="Enemy","Next route","Off"
+    s.stuckTravel="Walk"
+    start(a) tick(30)
+    check(current and current.recovering and math.abs(root.Position.X-15.5)<.6,"recovery walks to nearest living opponent and excludes teammates")
+    tick(40)
+    check(not current and selected==b,"failed recovery trip advances to next priority")
+    reset()
+    local before=tweenCount
+    s.stuckTravel="Tween" tweenOn=false
+    start(a) tick(10)
+    check(selected==b and tweenCount==before,"recovery Tween respects disabled fallback")
+    reset()
+    tweenOn=true start(a) tick(6)
+    check(current and current.tween and tweenCount==before+1,"opt-in recovery tween starts")
+    play.Activated:Fire()
+    local x=root.Position.X
+    tick(60)
+    check(not current and root.Position.X==x and not pending and not V.armed,"Stop cancels trip and prevents fallback")
+    reset()
+    s.stuckTravel="Teleport" workspace.blocked=true
+    start(a) tick(10)
+    check(selected==b and root.Position.X==0,"blocked recovery teleport falls through")
+    reset()
+    workspace.blocked=false
+    local sent
+    local previousCFrame=root.CFrame
+    -- Simulate BasePart.CFrame updating Position on the same frame.
+    root.CFrame=nil
+    setmetatable(root,{
+        __index=function(_,k) if k=="CFrame" then return previousCFrame end end,
+        __newindex=function(t,k,v)
+            if k=="CFrame" then
+                if v.X~=t.Position.X then sent=v.X t.Position=v end
+                previousCFrame=v
+            else rawset(t,k,v) end
+        end,
+    })
+    start(a) tick(6)
+    check(sent==15.5 and current and current.recovering,"explicit recovery teleport checks and uses a grounded approach")
+    setmetatable(root,nil)
+    reset()
+    roster={pl,opponent(121,"Red",100)}
+    start(a) tick(10)
+    check(selected==b and root.Position.X==0,"distant recovery target rejected")
+    reset()
+    s.stuckTravel="Walk" s.stuckFirst="Void"
+    ground=function(x) if x<11 then return 0 end end
+    start(a) tick(10)
+    check(selected==b and root.Position.X==0,"untagged missing floor never counts as a void target")
+    reset()
+    local marker={Position=Vector3.new(9,1,0),CFrame={LookVector=Vector3.new(1,0,0)}}
+    function marker:IsA(k) return k=="BasePart" end
+    function marker:IsDescendantOf(o) return o==workspace end
+    services.CollectionService={
+        GetTagged=function(_,tag) if tag=="HeavenlyVoid" then return {marker} end return {} end,
+        HasTag=function(_,part,tag) return part==marker and tag=="HeavenlyVoid" end,
+    }
+    start(a) tick(25)
+    check(current and current.recovering and root.Position.X>11,"tagged void recovery follows marker orientation off the lip")
+    hum.Health=0 tick(5)
+    check(pending and pending.item==a and #spawnState.deaths==1,"death during recovery cancels later priorities")
+    reset()
+    V.execute=previous
+    cleanup()
 end
 suite()
 ]====])
@@ -1274,6 +1516,200 @@ end
 suite()
 ]====])
 
+extra("Heavenly Macro editor and rules",[====[
+local function suite()
+    local function check(ok,label)
+        assert(ok,label.." / "..status.Text)
+        print("OK",label)
+    end
+    -- Capture the controls rendered by the real row and rules factories.
+    local makeObject,items=Instance.new,{}
+    Instance.new=function(class)
+        local o=makeObject(class)
+        items[#items+1]=o
+        return o
+    end
+    for _,panel in ipairs({rows,V.extra}) do
+        function panel:ClearAllChildren()
+            for _,o in ipairs(items) do if o.Parent==self then o.Parent=nil end end
+        end
+    end
+    local function find(key,parent)
+        for i=#items,1,-1 do
+            local o=items[i]
+            if o.Parent==(parent or V.extra) and (o.Text==key or o.Name==key or o.PlaceholderText==key) then return o end
+        end
+        error("Missing "..key.." on "..V.page.." / "..status.Text)
+    end
+    local function press(key,parent) find(key,parent).Activated:Fire() end
+    local function set(key,value)
+        local box=find(key)
+        box.Text=value
+        box.FocusLost:Fire()
+    end
+    V.open("Routes")
+    check(header.Text=="Heavenly Macro","branded idle header")
+    gui.AbsoluteSize={X=568,Y=290}
+    resize()
+    check(V.short and body.Position.Y.Offset==141 and activity.menu.Position.Y.Offset<8,"landscape toolbar shares one line")
+    gui.AbsoluteSize={X=320,Y=640}
+    resize()
+    check(not V.short and body.Position.Y.Offset==189 and activity.menu.Position.Y.Offset==50,"portrait toolbar restores actions")
+    local a,b,c={name="A",pos=Vector3.zero},{name="B",pos=up},{name="C",pos=up*2}
+    add(a) add(b) add(c)
+    manage.Activated:Fire()
+    local function move(key,mouse,cancel)
+        local i={UserInputType=mouse and "MouseButton1" or "Touch",Position=Vector3.new(20,50,0)}
+        find(key,rows).InputBegan:Fire(i)
+        i.Position=Vector3.new(20,145,0)
+        input.InputChanged:Fire(mouse and {UserInputType="MouseMovement",Position=i.Position} or i)
+        if cancel then i.UserInputState="Cancel" end
+        input.InputEnded:Fire(i)
+    end
+    move("Route 1")
+    check(list[1]==a,"dragging scroll content cannot reorder")
+    move("Move 1",false,true)
+    check(list[1]==a and body.ScrollingEnabled,"cancelling handle restores scroll")
+    do
+        local prev=Vector2
+        Vector2={new=function(x,y) return {X=x,Y=y} end}
+        body.AbsolutePosition=Vector2.new(0,110)
+        body.AbsoluteSize=Vector2.new(310,200)
+        local i={UserInputType="Touch",Position=Vector3.new(20,250,0)}
+        find("Move 1",rows).InputBegan:Fire(i)
+        i.Position=Vector3.new(20,292,0)
+        input.InputChanged:Fire(i)
+        rs.Heartbeat:Fire(.05)
+        check(body.CanvasPosition.Y>0,"drag near the screen edge scrolls the route list")
+        fold.Activated:Fire() input.InputEnded:Fire(i) fold.Activated:Fire()
+        check(list[1]==a and body.ScrollingEnabled,"folding cancels a pending reorder")
+        body.CanvasPosition,Vector2=nil,prev
+    end
+    move("Move 1")
+    check(list[3]==a and selected==a and body.ScrollingEnabled,"touch handles move a route on release")
+    move("Move 1",true)
+    check(list[3]==b and selected==b and list[1]==c,"mouse handles use scaled drag distance")
+    V.query="c" redraw()
+    move("Move 1")
+    check(list[1]==c and status.Text:find("Clear Find"),"filtered drag leaves hidden rows intact")
+    V.query="" redraw()
+    V.selectMany.Activated:Fire()
+    press("Route 3",rows) press("Route 1",rows)
+    check(V.chosen[1]==b and V.chosen[2]==c and selected==b,"selection order separate from active route")
+    V.selection.rules.Activated:Fire()
+    workspace.CurrentCamera={CFrame={LookVector=up}}
+    press("captureCamera")
+    check(b.rules.captureCamera and c.rules.captureCamera and not a.rules and b.view==up and not V.settings.captureCamera,
+        "bulk camera on overrides false global and captures the view")
+    press("captureCamera")
+    check(b.rules.captureCamera==false and not c.view,"explicit false override clears the camera")
+    set("radius","0")
+    set("radius","99")
+    check(b.rules.radius==0 and c.rules.radius==0,"invalid override preserves explicit zero")
+    press("Idle") press("idleForward") set("idleTime","3s-7s") set("idleDistance","2")
+    check(c.rules.idleForward and b.rules.idleTime=="3s-7s" and b.rules.idleDistance==2,"idle rule editor")
+    press("Interact") press("interactEnd") set("interactCount","3") set("interactCount","1.5")
+    set("interactHold","-0.5")
+    check(b.rules.interactEnd and b.rules.interactCount==3 and b.rules.interactHold==nil,"prompt overrides validate hold and repeat counts")
+    press("Playback") press("manual") press("switchRoutes") set("switchTime","5s-2m") set("switchTime","0s")
+    check(c.rules.switchTime=="5s-2m" and c.rules.switchRoutes and b.rules.manual=="Stop","playback override controls")
+    press("Back to routes")
+    V.selection.group.Activated:Fire()
+    find("Group name").Text="In order"
+    press("Create group")
+    check(V.page=="Groups" and #V.groups==1 and V.groups[1].items[1]==b.id and V.groups[1].items[2]==c.id,
+        "quick grouping from Routes preserves tap order and stable IDs")
+    V.open("Menu") press("Global rules")
+    press("captureCamera") set("radius","5")
+    check(V.settings.captureCamera and V.rule(b,"captureCamera")==false and V.rule(a,"radius")==5 and V.rule(c,"radius")==0,
+        "global changes affect only inherited values")
+    press("Back to routes")
+    V.details.Activated:Fire() press("Point rules") press("Inherit captureCamera")
+    check(b.rules.captureCamera==nil and V.rule(b,"captureCamera") and not V.rule(c,"captureCamera"),
+        "return one rule to inheritance without changing the rest of a selection")
+    V.open("Routes") V.details.Activated:Fire()
+    root.Position=Vector3.new(16,3,0)
+    local key=b.id
+    press("Update here")
+    check(b.pos.X==16 and b.id==key and V.used(key) and b.rules.switchRoutes,"Update here preserves references and rules")
+    press("Pick again")
+    check(picking and picking.replace==b,"Pick again targets this route")
+    play.Activated:Fire()
+    check(not picking and b.pos.X==16,"cancelled pick leaves position intact")
+    V.details.Activated:Fire() press("Pick again")
+    local originalRay=workspace.Raycast
+    workspace.CurrentCamera.ViewportPointToRay=function() return {Origin=up,Direction=up*(-1)} end
+    workspace.Raycast=function()
+        local part={FindFirstAncestorOfClass=function() end,IsA=function() return false end}
+        return {Instance=part,Normal=up,Position=Vector3.new(14,0,0)}
+    end
+    input.TouchTapInWorld:Fire({X=15,Y=15},false)
+    workspace.Raycast=originalRay
+    check(not picking and #list==3 and b.id==key and b.pos.X==14 and V.used(key),
+        "repicking updates the referenced route without appending")
+    V.details.Activated:Fire() press("Record over")
+    check(recording and recording.replace==b and not b.steps,"recording leaves the old point intact until saved")
+    root.Position=Vector3.new(20,3,0) tick(1)
+    play.Activated:Fire()
+    check(not recording and b.pos.X==14,"cancelled recording leaves original point intact")
+    V.details.Activated:Fire() press("Record over")
+    root.Position=Vector3.new(27,3,0) tick(1)
+    record.Activated:Fire()
+    check(not recording and #b.steps==2 and b.id==key and b.pos==nil and #list==3 and V.used(key),
+        "Save walk atomically replaces destination under the same ID")
+    local original=b.steps
+    V.details.Activated:Fire() press("Re-record")
+    root.Position=Vector3.new(35,3,0) tick(1)
+    finishRecord()
+    check(b.steps==original and not recording,"interruption keeps an existing walk")
+    V.details.Activated:Fire() press("Re-record")
+    root.Position=Vector3.new(43,3,0) tick(1)
+    record.Activated:Fire()
+    check(b.steps~=original and b.steps[2].pos.X==43 and b.id==key and b.rules.manual=="Stop",
+        "re-record updates walk in place")
+    V.selectMany.Activated:Fire() V.selection.all.Activated:Fire()
+    V.selection.delete.Activated:Fire() V.selection.delete.Activated:Fire()
+    check(#list==3 and V.chosen and status.Text:find("In order"),"bulk deletion checks all dependencies first")
+    V.selection.clear.Activated:Fire()
+    press("Route 2",rows)
+    V.selection.delete.Activated:Fire()
+    check(#list==3 and V.checkedDelete,"bulk deletion requires confirmation")
+    press("Route 2",rows) press("Route 2",rows)
+    V.selection.delete.Activated:Fire()
+    check(#list==3,"selection changes invalidate pending confirmation")
+    V.selection.delete.Activated:Fire()
+    check(#list==2 and not table.find(list,a) and not V.chosen,"confirmed bulk deletion removes only selected routes")
+    selected=b
+    manage.Activated:Fire()
+    duplicate.Activated:Fire()
+    check(selected~=b and selected.rules~=b.rules and selected.steps~=b.steps,"copied route gets independent rules and checkpoints")
+    V.open("Rules") press("Clear all overrides") press("Clear all overrides")
+    check(not selected.rules and b.rules.manual=="Stop","clear overrides affects only the copy")
+    local data=V.export()
+    V.open("Routes") V.selectMany.Activated:Fire() V.selection.all.Activated:Fire()
+    V.restore(data)
+    check(not V.chosen and not editOpen and V.lookup(list,key).rules.switchTime=="5s-2m",
+        "restoring profile clears editor state and keeps point rules")
+    V.open("Routes")
+    start(V.lookup(list,key))
+    pauseButton.Activated:Fire()
+    local checkpoint=paused
+    check(checkpoint and checkpoint.item.id==key,"pause captures recording checkpoint")
+    activity.save.Activated:Fire()
+    check(paused==checkpoint and pauseButton.Text=="Resume" and selected~=checkpoint.item,
+        "saving a point while paused preserves resume state")
+    manage.Activated:Fire()
+    duplicate.Activated:Fire()
+    check(paused==checkpoint and pauseButton.Text=="Resume" and #list==5,
+        "copying a route while paused preserves resume state")
+    pauseButton.Activated:Fire()
+    check(current and current.item==checkpoint.item,"resume still targets the paused recording")
+    stop("done")
+    cleanup()
+end
+suite()
+]====])
+
 extra("Mobile controls, profile actions and onboarding",[====[
 local function suite()
     local function check(ok,label)
@@ -1392,7 +1828,8 @@ local function suite()
     swipe(panel)
     check(current,"panel scroll leaves navigation alone")
     swipe(V.overlay)
-    check(not current and status.Text=="Manual control","non-interactive overlay never blocks thumbstick override")
+    check(not current and paused and status.Text:match("Paused"),"non-interactive overlay never blocks thumbstick override")
+    play.Activated:Fire()
     local previous=V.execute
     local attempts=0
     V.execute=function()
@@ -1538,6 +1975,55 @@ local function bridges()
     trial(190,1,false,4,0,"Removed live")
     trial(190,1,false,2.1,.37,"Planner")
     trial(190,1,false,4,0,"Cancel")
+    -- A false jump label at the mouth of a level bridge, and tiny plank
+    -- seams directly under both mesh waypoints and floor probes.
+    workspace.Raycast=ray
+    for _,missingMesh in ipairs({false,true}) do
+        stop("Seam test") tick(3) list={}
+        ground=function(x,z)
+            if x<3 or x>37 then return 0 end
+            if math.abs(z)<=1.2 and math.abs((x+2)%4-2)>.055 then return 0 end
+        end
+        pf.fail,pf.jump=missingMesh,true
+        root.Position=up*3
+        jumps,air=0,0
+        local target={name="Plank bridge",pos=Vector3.new(40,0,0)}
+        add(target)
+        V.settings.livePath=true
+        V.previewPath() tick(80)
+        local preview=V.idlePlan
+        assert(preview and preview.done and preview.plan and #preview.plan>0,"no deck preview")
+        for _,p in ipairs(preview.plan) do assert(not p.jump and not p.takeoff,"false jump in deck preview") end
+        start(target)
+        for frame=1,200 do
+            if missingMesh and math.abs(root.Position.X-4)<.1 then hum.FloorMaterial="Air" end
+            tick(1)
+        end
+        assert(status.Text:match("Arrived") and jumps==0 and tweenCount==0 and root.Position.X>38,
+            "level deck became a jump or retry: "..status.Text)
+        V.settings.livePath=false V.clearPath()
+    end
+    ground=function(x) if x<1.5 or x>2.5 then return 0 end end
+    assert(not V.walkStrip(Vector3.zero,Vector3.new(4,0,0),.52),"missing plank was treated as a seam")
+    -- Simulate a physical obstruction missed by both mesh and rays. With
+    -- automatic retries disabled the same run must take a different line.
+    stop("Blocked stride") tick(3) list={}
+    root.Position=up*3
+    pf.fail,pf.jump=false,false
+    ground=function() return 0 end
+    local goal={pos=Vector3.new(26,0,0)}
+    add(goal) start(goal)
+    local hit,detoured=false,false
+    for frame=1,180 do
+        local prev=root.Position
+        tick(1)
+        local p=root.Position
+        if p.X>=4.7 and p.X<6.7 and math.abs(p.Z)<.6 then root.Position=prev hit=true end
+        if math.abs(p.Z)>.65 then detoured=true end
+        if not current then break end
+    end
+    assert(hit and detoured and status.Text:match("Arrived") and jumps==0 and tweenCount==0,
+        "stalled walk did not change line: "..status.Text)
     print("OK","bridge planner, missing or stale navmesh, live removal, overhead block, cancellation and walk-only")
     cleanup()
 end
@@ -1623,7 +2109,7 @@ local function followTraces()
     hum.Health=0 tick(2) hum.Health=100 tick(8)
     assert(current and current.followRadius==10 and rolls==2,"Local respawn changed the sample")
     input.InputBegan:Fire({KeyCode="W"},false) tick(6)
-    assert(not current and not pending and status.Text=="Manual control","Manual control releases Follow")
+    assert(not current and not pending and paused and status.Text:match("Paused"),"Manual control pauses Follow")
     math.random=random V.settings.varied=false
 
     local routine={id=V.uid(),enabled=true,name="Follow then wait",kind="routine",count=1,steps={
@@ -1943,4 +2429,175 @@ local function previewTest()
     print("OK","live path preview, drift, frame parity, jump layers and cancellation")
 end
 previewTest()
+]====])
+
+extra("Macro route rules and directional markers",[====[
+local function macroRules()
+    local v=Vector3.new
+    local s=V.settings
+    local a={name="First",pos=v(7,0,0),face=v(0,0,-1)}
+    local b={name="Walk",steps={{pos=v(0,0,0)},{pos=v(30,0,0)}},face=v(1,0,0)}
+    add(a) add(b)
+    local cam={CFrame={LookVector=v(0,0,1)}}
+    workspace.CurrentCamera=cam
+    CFrame.lookAt=function(p,q) return {Position=p,LookVector=(q-p).Unit} end
+    V.setRule(b,"captureCamera",true)
+    assert(b.view.Z==1 and not a.view and not s.captureCamera)
+    s.idle=true s.radius=4
+    V.setRule(a,"idle",false)
+    V.setRule(a,"radius",0)
+    assert(not V.rule(a,"idle") and V.rule(a,"radius")==0)
+    assert(V.rule(b,"idle") and V.rule(b,"radius")==4)
+    local raw=V.export()
+    V.restore(raw)
+    a,b=list[1],list[2]
+    s=V.settings
+    assert(b.face.X==1 and b.view.Z==1 and V.rule(b,"captureCamera"))
+    assert(not V.rule(a,"idle") and V.rule(a,"radius")==0)
+    V.setRule(a,"idle",nil) V.setRule(a,"radius",nil)
+    assert(not a.rules and V.rule(a,"idle") and V.rule(a,"radius")==4)
+    for key,value in pairs({manual="Freeze",switchTime="0s",interactCount=1.5,interactHold=-.5,unknown=true}) do
+        local d=V.snapshot() d.routes[1].rules={[key]=value}
+        assert(not pcall(V.validate,d),"invalid rule accepted "..key)
+    end
+    selected=a
+    updateMarker()
+    assert(#V.decor==11 and V.decor[1].Name=="Head" and V.decor[9].CFrame.Position.Z<0)
+    for _,p in ipairs(V.decor) do assert(not p.CanCollide and not p.CanQuery and not p.CanTouch) end
+    root.Position=v(90,3,0) updateMarker()
+    assert(#V.decor==1 and V.decor[1].Name=="Destination")
+    s.reduced=true V.previewPoint(a) updateMarker()
+    assert(#V.decor==11,"far preview did not show avatar")
+    V.restoreCamera()
+    s.markers="Off" updateMarker()
+    assert(#V.decor==0)
+    -- Forward idle must not choose a different direction to get around a ledge.
+    root.Position=v(0,3,0)
+    local run={item=a,owner=a,root=root,h=hum,char=char}
+    current=run
+    s.idleForward=true s.idleJump=0 s.idleDistance=2
+    root.CFrame={LookVector=v(1,0,0)}
+    ground=function(x) if x<=2.1 then return 0 end end
+    V.idleMove(run,Vector3.zero)
+    assert(hum.dir.Magnitude==0 and direction.Magnitude==0,"no braking room")
+    ground=function() return 0 end
+    task.spawn(function() root.CFrame={LookVector=v(1,0,0)} V.idleMove(run,Vector3.zero) brake() end)
+    local peak=0
+    for i=1,20 do tick(1) peak=math.max(peak,root.Position.X) assert(root.Position.Z==0) end
+    assert(peak>=1.5 and root.Position.X<.5,"forward idle step and return")
+    cleanup()
+    print("OK","point inheritance, saved recordings, camera, invalid overrides, block direction, idle edge")
+end
+macroRules()
+]====])
+
+extra("Macro route crowd switching and shuffle",[====[
+local function macroCrowds()
+    local v=Vector3.new
+    local a={name="Around",steps={{pos=v(0,0,0)},{pos=v(40,0,0)},{pos=v(40,0,40)}}}
+    local b={name="Quiet",pos=v(0,0,60)}
+    add(a) add(b)
+    local function visitor(x,z,t)
+        local body={Position=v(x,3,z),Parent=char}
+        return {root=body,Team=t,Character={FindFirstChild=function() return body end,
+            FindFirstChildOfClass=function() return {Health=100} end}}
+    end
+    local team={}
+    pl.Team=team
+    local corner,mid,friend=visitor(39,1),visitor(17,0),visitor(41,3,team)
+    Players.GetPlayers=function() return {pl,corner,mid,friend} end
+    local s=V.settings
+    s.peopleRadius=4
+    assert(V.nearCount(a)==0)
+    s.peopleScope="Whole route"
+    assert(V.nearCount(a)==3 and V.nearCount(b)==0,"double counted corner or missed an interior segment")
+    s.peopleFilter="Opponents"
+    assert(V.nearCount(a)==2)
+    s.crowdBand,s.crowdHighlight=true,true
+    CFrame.fromMatrix=function(p,x,y) return {Position=p,x=x,y=y} end
+    selected=a updateMarker()
+    assert(#V.outlines==2 and #V.decor==6 and V.decor[3].Size.X==40)
+    s.crowdBand,s.crowdHighlight=false,false
+    updateMarker()
+    assert(#V.outlines==0 and #V.decor==1)
+    s.strictPick=true
+    s.peopleBias="Fewer" assert(V.chooseNext("Random",b)==b)
+    s.peopleBias="More" assert(V.chooseNext("Random",a)==a)
+    s.crowdSwitch=true s.crowdThreshold=1 s.crowdCooldown=2
+    start(b) tick(6)
+    assert(current and current.item==a,"switch toward crowd")
+    s.peopleBias="Fewer" tick(16)
+    assert(current and current.item==a,"did not respect cooldown")
+    tick(36)
+    assert(current and current.item==b,"switch away from crowd")
+    stop("off")
+    s.peopleBias="None" s.fairShuffle=true V.visits={}
+    for i=1,24 do V.onVisit(a) end
+    assert(#V.visits==12)
+    local draws=0
+    for i=1,100 do
+        if V.drawSpot({{a.id},{b.id}},nil,function() return (i-.5)/100 end)==1 then draws=draws+1 end
+    end
+    assert(draws>0 and draws<10,"recent arrivals should be less likely, not excluded")
+    V.open("Nearby players") tick(6)
+    cleanup()
+    print("OK","route capsules, distinct opponents, strict picks, switches, cooldown, recency weights")
+end
+macroCrowds()
+]====])
+
+extra("Macro prompt holds and session controls",[====[
+local function macroSessions()
+    local v=Vector3.new
+    local a={name="Chest",pos=v(24,0,0)}
+    add(a)
+    local prompts={PromptShown=signal(),PromptHidden=signal()}
+    services.ProximityPromptService=prompts
+    V.watchPrompts()
+    local function door(x,duration)
+        local p={Enabled=true,MaxActivationDistance=6,HoldDuration=duration,count=0,ends=0,
+            Parent={IsA=function(_,name) return name=="BasePart" end,Position=v(x,3,0)}}
+        function p:InputHoldBegin() self.count=self.count+1 self.at=now end
+        function p:InputHoldEnd() self.ends=self.ends+1 self.elapsed=now-self.at end
+        prompts.PromptShown:Fire(p)
+        return p
+    end
+    local path,chest=door(8,.2),door(24,.25)
+    local s=V.settings
+    s.interactPath=true
+    V.setRule(a,"interactEnd",true) V.setRule(a,"interactCount",3) V.setRule(a,"interactHold",0)
+    V.open("Interactions") start(a) tick(100)
+    assert(not current and not V.holdToken and path.count==1 and path.ends==1)
+    assert(chest.count==3 and chest.ends==3 and chest.elapsed>=.249,"arrival repeats or game minimum")
+    V.setRule(a,"interactHold",2)
+    start(a) tick(4)
+    assert(V.holdToken) stop("cancel") tick(50)
+    assert(chest.count==4 and chest.ends==4 and not V.holdToken,"late prompt after Stop")
+    prompts.PromptHidden:Fire(chest)
+    V.setRule(a,"interactEnd",false)
+    local calls={}
+    local tp={TeleportInitFailed=signal()}
+    services.TeleportService=tp
+    function tp:Teleport(place,who) table.insert(calls,place) end
+    Players.PlayerAdded=signal()
+    V.initReconnect()
+    s.sessionMode="Rejoin" s.sessionTime="10s"
+    V.open("Sessions") start(a) tick(12)
+    assert(V.armed and V.sessionAt and not V.rejoining)
+    pause() tick(230) assert(not V.rejoining and #calls==0,"paused timer fired")
+    pauseButton.Activated:Fire() tick(205)
+    assert(V.rejoining and V.rejoining.source=="Timer")
+    stop("cancel") tick(75)
+    assert(#calls==0 and not V.sessionAt,"cancelled timer dispatched")
+    s.sessionMode="Off" s.staffHop=true s.staffIds="456, 123"
+    start(a) tick(12)
+    Players.PlayerAdded:Fire({UserId=12}) assert(not V.rejoining)
+    Players.PlayerAdded:Fire({UserId=123}) assert(V.rejoining and V.rejoining.mode=="Server hop")
+    tick(75) assert(#calls==1,"server list unavailable should fall back to matchmaking")
+    stop("done")
+    Players.PlayerAdded:Fire({UserId=456}) assert(not V.rejoining)
+    cleanup()
+    print("OK","visible prompts, hold minimum, Stop, timer pause, join filter, matchmaking fallback")
+end
+macroSessions()
 ]====])

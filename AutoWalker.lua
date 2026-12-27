@@ -1,4 +1,4 @@
--- Heavenly Universal V2 | Auto Walker
+-- Heavenly Macro | Heavenly Universal
 -- Standalone LocalScript in StarterPlayer > StarterPlayerScripts.
 -- Session routes survive character respawns. Walk, jump and climb before using optional tween travel.
 
@@ -43,8 +43,9 @@ local Players = game:GetService("Players")
 local Run = game:GetService("RunService")
 local Input = game:GetService("UserInputService")
 local PF = game:GetService("PathfindingService")
-local player = assert(Players.LocalPlayer, "Auto Walker requires a client")
+local player = assert(Players.LocalPlayer, "Heavenly Macro requires a client")
 local guiParent = player:WaitForChild("PlayerGui")
+-- Keep the legacy ID so a reload also shuts down an older client.
 local id = "HeavenlyAutoWalker"
 local binding = id .. tostring({})
 local old = guiParent:FindFirstChild(id)
@@ -69,7 +70,7 @@ end
 local list, selected, last = {}, nil, nil
 local mode, auto, delay = "Single", false, 2
 local options={delayEnabled=true,delayMax=2,autoRetry=true,keepTrying=true,drift=30,hop=10}
-local spawnState={}
+local spawnState={deaths={}}
 function spawnState.parse(text)
     local function seconds(value)
         local n,unit=value:match("^%s*(%d+)%s*([smh]?)%s*$")
@@ -93,7 +94,7 @@ local function respawnDelay()
 end
 local human, chance = false, 15
 local parkour,autoStand,tweenOn,tweenSpeed,topPick=true,true,true,22,false
-local current, pending, paused, recording, picking, marker
+local current, pending, paused, recording, picking
 local redraw, refresh, start, stop, finishRecord, updateMarker
 local direction = Vector3.zero
 local function rig()
@@ -147,7 +148,14 @@ local V={
         lines=false, range=400, alpha=85, debug=false, follow=7, nearby=3,
         varied=false, nearMin=5, nearMax=10, friends=true, user=0,
         peopleBias="None",peopleRule="Any",peopleRadius=25,peopleMin=0,peopleMax=3,peopleBoost=4,peopleLabels=false,
-        shutdown="Off",
+        idleForward=false, avatarMarkers=true,
+        manual="Pause", switchRoutes=false, switchTime="1m-3m",
+        deathBoost="Off", deathCount=3, deathWindow=60, deathCut=5, deathPercent=50,
+        stuckAfter=3, stuckFirst="Off", stuckSecond="Off", stuckThird="Off", stuckTravel="Walk",
+        peopleScope="Point", peopleFilter="All", strictPick=false, fairShuffle=false,
+        crowdSwitch=false, crowdThreshold=3, crowdCooldown=8, crowdBand=false, crowdHighlight=false,
+        interactPath=false, interactEnd=false, interactCount=1, interactHold=-1,
+        shutdown="Off", sessionMode="Off", sessionTime="20m-40m", staffHop=false, staffIds="", autoStart=false,
         style="Mobile", livePath=false, pathSteering=true, pathJumps=true, pathBand=true,
     },
 }
@@ -175,11 +183,35 @@ function V.contains(item)
     if item.kind=="routine" then return table.find(V.routines,item) end
     return table.find(list,item)
 end
+-- Store sparse exceptions. False and zero are valid overrides.
+V.ruleKeys={}
+for _,key in ipairs({"captureCamera","facing","entry","radius","idle","idleTime","idleDistance",
+    "idleChance","idleJump","idleForward","interactPath","interactEnd","interactCount","interactHold",
+    "manual","switchRoutes","switchTime","recovery"}) do V.ruleKeys[key]=true end
+function V.rule(item,key)
+    if item and item.rules and item.rules[key]~=nil then return item.rules[key] end
+    return V.settings[key]
+end
+function V.setRule(item,key,value)
+    assert(V.ruleKeys[key],"Unknown rule")
+    if value~=nil then
+        item.rules=item.rules or {}
+        item.rules[key]=value
+    elseif item.rules then
+        item.rules[key]=nil
+        if not next(item.rules) then item.rules=nil end
+    end
+    if key=="captureCamera" then
+        local camera=workspace.CurrentCamera
+        if not V.rule(item,key) then item.view=nil
+        elseif camera and camera.CFrame then item.view=camera.CFrame.LookVector end
+    end
+end
 function V.capture(item)
     local _,r=rig()
     local camera=workspace.CurrentCamera
     item.face=r and r.CFrame and r.CFrame.LookVector
-    item.view=V.settings.captureCamera and camera and camera.CFrame.LookVector or nil
+    item.view=V.rule(item,"captureCamera") and camera and camera.CFrame and camera.CFrame.LookVector or nil
 end
 
 -- Touch-friendly compact panel. The status and Stop stay visible when folded.
@@ -274,10 +306,10 @@ local emblem=make("Frame",panel,{Position=UDim2.fromOffset(17,17),Size=UDim2.fro
     BackgroundColor3=accent,Rotation=45,BorderSizePixel=0})
 make("UICorner",emblem,{CornerRadius=UDim.new(0,4)})
 make("Frame",emblem,{BackgroundColor3=white,Size=UDim2.fromOffset(5,5),Position=UDim2.fromOffset(6,6),BorderSizePixel=0})
-local header=label(panel,"Heavenly",43,3,-160,26)
+local header=label(panel,"Heavenly Macro",43,3,-160,26)
 header.TextSize=16
 header.Font=Enum.Font.GothamBold
-local subtitle=label(panel,"AUTO WALKER   /   V2",44,27,-150,15)
+local subtitle=label(panel,"ROUTES   /   READY",44,27,-150,15)
 subtitle.TextSize=10
 subtitle.TextColor3=sky
 header.Active = true
@@ -294,19 +326,25 @@ local rail=round(make("Frame",panel,{BackgroundColor3=muted,Position=UDim2.fromO
 local fill=round(make("Frame",rail,{BackgroundColor3=sky,Size=dim(0,0,1,0)}))
 function activity.show()
     if disposed then return end
-    local item=current and (current.via or current.item) or pending and pending.item or paused and paused.item
+    local item=current and (current.via or current.item) or pending and pending.item or paused and paused.item or V.armed and V.armed.item
     local follow=not item and (V.page=="Follow" or V.page=="Players")
     local target=follow and V.findPlayer(V.settings.user)
     if not item and not follow then item=selected end
     header.Text=recording and "Recording" or picking and "Pick a target" or
-        (follow and (target and "@"..target.Name or "Pick a player")) or item and item.name or "Heavenly"
+        (follow and (target and "@"..target.Name or "Pick a player")) or item and item.name or "Heavenly Macro"
     local modeLabel=follow and (V.continuous and "CONTINUOUS" or "FOLLOW ONCE") or
         item and (item.kind=="follow" and (item.continuous and "CONTINUOUS" or "FOLLOW ONCE") or
         item.kind=="routine" and "ROUTINE" or item.steps and (item.reverse and "REVERSE" or "PLAYBACK") or "WALK TO")
-    if human and not follow and (not item or item.kind~="follow") then
+    local nextAt=current and current.switchAt or V.armed and V.armed.switchAt
+    if V.armed or nextAt then
+        local nextLabel=nextAt and ("NEXT "..spawnState.format(math.max(0,math.ceil(nextAt-os.clock()))))
+        subtitle.Text="ARMED  ·  "..(nextLabel or (auto and "RESPAWN" or V.settings.crowdSwitch and "CROWD" or "SESSION"))
+    elseif paused then
+        subtitle.Text=paused.failed and "BLOCKED  ·  RETRY" or "PAUSED  ·  RESUME"
+    elseif human and not follow and (not item or item.kind~="follow") then
         subtitle.Text="HUMAN   ·   "..activity.drift.." drift   "..activity.hop.." hop"
     else
-        subtitle.Text=modeLabel or "AUTO WALKER   /   V2"
+        subtitle.Text=modeLabel or "ROUTES   /   READY"
     end
     subtitle.TextColor3=human and rgb(139,235,216) or sky
 end
@@ -343,9 +381,12 @@ local function resize(x,y,smooth)
     -- Keep enough logical width for four labelled tabs and a separate Stop.
     local scale=math.max(.1,math.min(V.settings.scale*.01,(area.X-8)/310,(area.Y-8)/280))
     V.scale.Scale=scale
-    local w=math.max(310,math.min(area.Y<440 and 346 or 384,(area.X-8)/scale))
+    local short=area.Y/scale<445 and (area.X-8)/scale>=530
+    local w=math.max(310,math.min(short and 582 or 416,(area.X-8)/scale))
     local inset=area.Y>=410 and math.min(116,area.Y*.21) or 12
-    local height=folded and 91 or math.min(560,math.max(272,(area.Y-inset-8)/scale))
+    local height=folded and 91 or math.min(684,math.max(272,(area.Y-inset-8)/scale))
+    V.viewTop=short and 141 or 189
+    if V.fitControls then V.fitControls(short) end
     -- Centre on phones by default. Leave room for both thumb controls.
     local right=math.max(0,area.X-w*scale)
     local preferred=area.X>=960 and right-16 or right*.5
@@ -376,7 +417,25 @@ do
         Follow={{1,14,4,10},{4,10,9,10},{9,10,12,14},{3,5,6,2},{6,2,9,5},{9,5,6,8},{6,8,3,5},{11,6,15,6},{13,4,13,8}},
         Motion={{1,8,4,8},{4,8,6,2},{6,2,10,14},{10,14,12,8},{12,8,15,8}},
         Profiles={{1,13,1,3},{1,3,6,3},{6,3,8,5},{8,5,15,5},{15,5,15,13},{15,13,1,13},{1,7,15,7}},
+        Rules={{1,4,15,4},{1,12,15,12},{5,1,5,7},{11,9,11,15}},
+        Map={{1,4,6,2},{6,2,10,4},{10,4,15,2},{15,2,15,12},{15,12,10,14},{10,14,6,12},{6,12,1,14},{1,14,1,4},{6,2,6,12},{10,4,10,14}},
+        Cycle={{2,7,5,3},{5,3,12,3},{12,3,15,7},{15,7,15,3},{15,7,11,7},{14,10,11,14},{11,14,4,14},{4,14,1,10},{1,10,1,14},{1,10,5,10}},
+        Clock={{4,1,12,1},{4,15,12,15},{5,1,5,5},{11,1,11,5},{5,11,5,15},{11,11,11,15},{5,5,11,11},{5,11,11,5}},
+        Help={{3,5,6,2},{6,2,10,2},{10,2,13,5},{13,5,8,9},{8,9,8,10},{8,13,8,14}},
+        Touch={{2,2,7,15},{2,2,15,7},{15,7,10,9},{7,15,9,10},{9,9,14,14}},
     }
+    function V.icon(parent,key,position)
+        local icon=make("Frame",parent,{BackgroundTransparency=1,Position=position,Size=UDim2.fromOffset(16,16)})
+        local strokes={}
+        for _,p in ipairs(paths[key]) do
+            local dx,dy=p[3]-p[1],p[4]-p[2]
+            local length=math.sqrt(dx*dx+dy*dy)+1
+            strokes[#strokes+1]=round(make("Frame",icon,{BorderSizePixel=0,BackgroundColor3=sky,
+                Position=UDim2.fromOffset((p[1]+p[3]-length)*.5,(p[2]+p[4]-2)*.5),
+                Size=UDim2.fromOffset(length,2),Rotation=math.deg((math.atan2 or math.atan)(dy,dx))}))
+        end
+        return strokes
+    end
     for i,name in ipairs({"Routes","Follow","Motion","Profiles"}) do
         local tab=button(controls,"",(i-1)/4,0,.25,function() V.open(name) end)
         tab.Name=name
@@ -384,15 +443,7 @@ do
         local caption=label(tab,name,0,19,0,23)
         caption.TextSize=12
         caption.TextXAlignment=Enum.TextXAlignment.Center
-        local icon=make("Frame",tab,{BackgroundTransparency=1,Position=dim(.5,-8,0,4),Size=UDim2.fromOffset(16,16)})
-        local strokes={}
-        for _,p in ipairs(paths[name]) do
-            local dx,dy=p[3]-p[1],p[4]-p[2]
-            local length=math.sqrt(dx*dx+dy*dy)+1
-            strokes[#strokes+1]=round(make("Frame",icon,{BorderSizePixel=0,
-                Position=UDim2.fromOffset((p[1]+p[3]-length)*.5,(p[2]+p[4]-2)*.5),
-                Size=UDim2.fromOffset(length,2),Rotation=math.deg((math.atan2 or math.atan)(dy,dx))}))
-        end
+        local strokes=V.icon(tab,name,dim(.5,-8,0,4))
         local line=round(make("Frame",tab,{BackgroundColor3=sky,BorderSizePixel=0,
             Position=dim(.27,0,1,-3),Size=dim(.46,0,0,2)}))
         tabs[i]={name=name,button=tab,line=line,caption=caption,strokes=strokes}
@@ -403,6 +454,7 @@ header.Size=dim(1,-183,0,26)
 subtitle.Size=dim(1,-183,0,15)
 local fold
 fold = button(top,"–",0,0,.36,function()
+    if V.endReorder then V.endReorder(false) end
     folded = not folded
     controls.Visible = not folded
     V.showPage()
@@ -411,7 +463,7 @@ fold = button(top,"–",0,0,.36,function()
 end)
 -- One persistent hit target, even while folded, paused or waiting for spawn.
 local play=button(top,"Start",.36,0,.64,function()
-    if V.rejoining or pending or current or paused or picking or recording then stop("Stopped")
+    if V.rejoining or pending or current or paused or V.armed or picking or recording then stop("Stopped")
     elseif V.page=="Follow" or V.page=="Players" then
         local target=V.findPlayer(V.settings.user)
         if not target then say("Select a player on Follow") return end
@@ -453,7 +505,9 @@ local function brake()
     if hum then hum:Move(direction,false) end
 end
 local function cancelRun()
+    if V.releasePrompt then V.releasePrompt() end
     V.rejoining=nil
+    V.armed=nil
     if V.clearPath then V.clearPath() end
     if V.restoreCamera then V.restoreCamera() end
     if current then
@@ -465,7 +519,8 @@ local function cancelRun()
     pending = nil
 end
 stop = function(message)
-    if (pending or current) and not rig() then spawnState.skip=true end
+    spawnState.deaths={}
+    if V.endSessionTimers then V.endSessionTimers() end
     cancelRun()
     paused,recording,picking = nil,nil,false
     say(message)
@@ -528,6 +583,18 @@ function V.motion(h)
     local v=h.UseJumpPower and h.JumpPower or math.sqrt(2*g*math.max(h.JumpHeight,0))
     return v,g,math.min(14,v*v/(2*g))
 end
+-- A ray can pass exactly between two planks. Require level, unobstructed
+-- support on *both* sides of the miss, less than one third of a stud apart.
+-- This must not bridge a missing plank, a lip or a change in elevation.
+function V.seam(p,axis,ray)
+    if axis.Magnitude<.01 then return false end
+    local offset=axis.Unit*.16
+    local a=ray(p-offset+up*.32,up*(-.64))
+    if not a or a.Normal.Y<.85 then return false end
+    local b=ray(p+offset+up*.32,up*(-.64))
+    return b and b.Normal.Y>=.85 and math.abs(a.Position.Y-b.Position.Y)<.15
+        and not ray(a.Position+up*.18,up*4.7) and not ray(b.Position+up*.18,up*4.7)
+end
 function V.needsJump(a,b)
     if b.Y-a.Y>1.45 then return true end
     local d=b-a
@@ -535,7 +602,9 @@ function V.needsJump(a,b)
     for i=1,n-1 do
         local probe=a+d*(i/n)
         local floor=cast(probe+up*1.8,up*(-3.3))
-        if not floor or floor.Normal.Y<.55 or floor.Position.Y>probe.Y+1.35 then return true end
+        if floor then
+            if floor.Normal.Y<.55 or floor.Position.Y>probe.Y+1.35 then return true end
+        elseif not V.seam(probe,flat(d),cast) then return true end
     end
     return false
 end
@@ -915,6 +984,13 @@ function V.drive(run,pos,jump,check,precise,climb,style,takeoff,turn,runup)
     local airborne,attempts,issued=false,0,0
     if jump and not V.onFloor(run) then return false,"Need solid ground" end
     while valid(run) do
+        if V.holdToken and not run.flight then
+            local began=os.clock()
+            brake()
+            repeat Run.Heartbeat:Wait() until not V.holdToken or not valid(run)
+            if not valid(run) then return false,"Cancelled" end
+            startTime,progress=startTime+os.clock()-began,os.clock()
+        end
         if intended(run) then return true end
         if seated(h) then
             if run.flight then V.endJump(run,"interrupted") end
@@ -1028,9 +1104,13 @@ function V.drive(run,pos,jump,check,precise,climb,style,takeoff,turn,runup)
             progress=now
         end
         if distance<best-.15 then best,progress=distance,now end
-        if not jump and not climb and parkour and floor and now-progress>.5 and distance>.9
-            and not (run.plan and run.plan.bridge) and not run.followRadius then
-            jump=true
+        if not jump and not climb and floor and now-progress>.65 and distance>.9 and not run.followRadius then
+            -- Being stuck (for example against a bridge rail) is not evidence
+            -- that a jump would be safe. Let navigation inspect the floor again.
+            if distance>3.5 and h.WalkSpeed>0 then
+                run.blockedWalk={p=feet(root)+flat(pos-root.Position).Unit*2,expires=now+6}
+            end
+            return false,"Walk blocked"
         end
         if now-progress>2.25 or now-startTime>14 then
             if run.flight then V.endJump(run,airborne and "interrupted" or "rejected") end
@@ -1245,7 +1325,7 @@ function V.islandRoute(run,origin,goal,edge,reach)
         -- unresolved. Only use it after the other full-route searches fail.
         local partial=not src
         if partial then
-            if not frontier or run.item.steps then return end
+            if not frontier or (run.item.steps and not run.crossing) then return end
             src=frontier
         end
         if partial or src==finish.group then
@@ -1480,7 +1560,7 @@ function V.parkourPath(run,origin,goal)
     local function nextLanding()
         local delta=flat(goal-origin)
         local length=delta.Magnitude
-        if run.item.steps or length<4 or length>155 or math.abs(goal.Y-origin.Y)>30 then return end
+        if (run.item.steps and not run.crossing) or length<4 or length>155 or math.abs(goal.Y-origin.Y)>30 then return end
         local forward=delta.Unit
         local side=Vector3.new(-forward.Z,0,forward.X)
         local chosen,score,nearest,reason
@@ -1749,6 +1829,7 @@ function V.glide(run,target,goal)
             tw:Play()
             local success=false
             while valid(run) and tweenOn and os.clock()<untilTime do
+                if run.followChanged and run.followChanged() then break end
                 local updated=resolve(target)
                 if seated(run.h) or not updated or (goal-updated).Magnitude>2 then break end
                 if tw.PlaybackState==Enum.PlaybackState.Completed then success=true break end
@@ -1776,9 +1857,10 @@ end
 -- Sample once per choice, using only other living characters replicated here.
 -- Cache only for labels. Travel and random draws always take a fresh sample.
 function V.population()
-    local positions={}
+    local positions={characters={}}
     for _,p in ipairs(Players:GetPlayers()) do
-        if p~=player then
+        local teammate=player.Team and player.Team==p.Team and not player.Neutral and not p.Neutral
+        if p~=player and not (teammate and V.settings.peopleFilter=="Opponents") then
             local char=p.Character
             local root=char and char:FindFirstChild("HumanoidRootPart")
             local h=char and char:FindFirstChildOfClass("Humanoid")
@@ -1786,18 +1868,82 @@ function V.population()
                 local height=h.HipHeight or 0
                 local lift=height>0 and root.Size and height+root.Size.Y*.5 or 3
                 positions[#positions+1]=root.Position-up*lift
+                positions.characters[#positions]=char
             end
         end
     end
     return positions
 end
+-- Share one snapshot across the map, routing guard and status panel for a
+-- single 5 Hz update. Interactive picks and new walks still sample afresh.
+function V.displayPopulation()
+    if not V.sampling then return V.population() end
+    if not V.people then V.people=V.population() end
+    return V.people
+end
+-- The comparison must use the same geometry for idle and unplanned routes.
+-- Recordings use their saved polyline, individual points the direct approach.
+function V.corridor(item,pos)
+    if V.settings.peopleScope=="Point" then return {pos} end
+    if not item.steps then
+        local _,r=rig()
+        return r and {feet(r),pos} or {pos}
+    end
+    local path={}
+    for _,n in ipairs(item.steps) do
+        if n.jump and n.from then path[#path+1]=n.from end
+        path[#path+1]=n.pos
+    end
+    return path
+end
+function V.inRange(v,path,r)
+    local a=path[1]
+    if (v-a).Magnitude<=r then return true end
+    -- Long recordings may have hundreds of contacts. Reject runs of
+    -- sixteen segments at a time when the player is outside their bounds.
+    if #path>32 and not path.bounds then
+        path.bounds={}
+        for first=2,#path,16 do
+            local p=path[first-1]
+            local x1,x2,z1,z2=p.X,p.X,p.Z,p.Z
+            for j=first,math.min(first+15,#path) do
+                p=path[j]
+                x1,x2=math.min(x1,p.X),math.max(x2,p.X)
+                z1,z2=math.min(z1,p.Z),math.max(z2,p.Z)
+            end
+            path.bounds[first]={x1,x2,z1,z2}
+        end
+    end
+    local i=2
+    while i<=#path do
+        local box=path.bounds and path.bounds[i]
+        if box and (v.X<box[1]-r or v.X>box[2]+r or v.Z<box[3]-r or v.Z>box[4]+r) then
+            i=i+16
+            a=path[i-1]
+        else
+            local b=path[i]
+            -- Cheap rejection for long recordings before projecting onto a segment.
+            if v.X>=math.min(a.X,b.X)-r and v.X<=math.max(a.X,b.X)+r
+                and v.Z>=math.min(a.Z,b.Z)-r and v.Z<=math.max(a.Z,b.Z)+r then
+                local d=b-a
+                local t=math.clamp((v-a):Dot(d)/math.max(d:Dot(d),1e-9),0,1)
+                if (v-(a+d*t)).Magnitude<=r then return true end
+            end
+            a,i=b,i+1
+        end
+    end
+    return false
+end
 function V.nearCount(item,positions)
     local pos=resolve(item)
     if not pos then return nil end
+    if positions and positions[item] then return positions[item] end
+    local path=V.corridor(item,pos)
     local n=0
     for _,v in ipairs(positions or V.population()) do
-        if (v-pos).Magnitude<=V.settings.peopleRadius then n=n+1 end
+        if V.inRange(v,path,V.settings.peopleRadius) then n=n+1 end
     end
+    if positions then positions[item]=n end
     return n
 end
 function V.allows(item,positions)
@@ -1811,24 +1957,65 @@ function V.allows(item,positions)
     if filter=="Exactly" then return n==s.peopleMin end
     return n>=s.peopleMin and n<=s.peopleMax
 end
+V.visits={}
+function V.onVisit(item)
+    if not item.id then return end
+    table.insert(V.visits,item.id)
+    if #V.visits>12 then table.remove(V.visits,1) end
+end
 function V.drawSpot(choices,positions,random)
     local s=V.settings
-    if s.peopleBias=="None" or s.peopleBoost==1 or #choices==1 then return random(#choices) end
+    if #choices==1 or (not s.fairShuffle and (s.peopleBias=="None" or s.peopleBoost==1 and not s.strictPick)) then
+        return random(#choices)
+    end
     local low,high,counts=math.huge,0,{}
     for i,batch in ipairs(choices) do
-        local n=V.nearCount(V.lookup(list,batch[1]),positions) or 0
+        local n=s.peopleBias~="None" and V.nearCount(V.lookup(list,batch[1]),positions) or 0
         low,high,counts[i]=math.min(low,n),math.max(high,n),n
     end
-    if low==high then return random(#choices) end
     local total=0
     for i,n in ipairs(counts) do
-        local score=(s.peopleBias=="More" and n-low or high-n)/(high-low)
-        total=total+1+score*(s.peopleBoost-1)
+        local score=low==high and 1 or (s.peopleBias=="More" and n-low or high-n)/(high-low)
+        local weight=1+score*(s.peopleBoost-1)
+        if s.strictPick and score<1 then weight=0 end
+        if s.fairShuffle then
+            local cost=0
+            for j,id in ipairs(V.visits) do
+                if table.find(choices[i],id) then cost=cost+(12-#V.visits+j)/12 end
+            end
+            weight=weight/(1+cost*2)
+        end
+        total=total+weight
         counts[i]=total
     end
     local ticket=random()*total
     for i,weight in ipairs(counts) do if ticket<weight then return i end end
     return #choices
+end
+function V.crowdSwitch(item)
+    local s,now=V.settings,os.clock()
+    if not s.crowdSwitch or not item or item.kind then return end
+    local positions=V.displayPopulation()
+    local allowed=V.allows(item,positions)
+    if allowed and now<(V.crowdCheck or 0) then return end
+    V.crowdCheck=now+.6
+    local best=V.nearCount(item,positions)
+    local more=s.peopleBias=="More"
+    if not best or allowed and (now<(V.crowdNext or 0) or
+        (more and best>=s.crowdThreshold or not more and best<=s.crowdThreshold)) then return end
+    local choice
+    for _,r in ipairs(list) do
+        if r~=item and r.enabled and V.allows(r,positions) then
+            local n=V.nearCount(r,positions)
+            if n and (not choice and not allowed or more and n>best or not more and n<best) then
+                choice,best=r,n
+            end
+        end
+    end
+    if choice then
+        V.batch,V.crowdNext=nil,now+s.crowdCooldown
+        return choice
+    end
 end
 
 function V.tryDetour(run,goal)
@@ -1866,7 +2053,9 @@ function V.walkStrip(a,b,width,ray)
         for i=0,count do
             local q=p+(b-a)*(i/count)
             local hit=ray(q+up*.68,up*(-1.36))
-            if not hit or hit.Normal.Y<.76 or ray(hit.Position+up*.18,up*4.7) then return false end
+            if hit then
+                if hit.Normal.Y<.76 or ray(hit.Position+up*.18,up*4.7) then return false end
+            elseif not V.seam(q,span,ray) or ray(q+up*.18,up*4.7) then return false end
         end
     end
     return true
@@ -1880,6 +2069,11 @@ function V.walkNetwork(run,origin,goal,alive)
     if math.abs(goal.Y-origin.Y)>math.max(16,flat(goal-origin).Magnitude*.55) then return end
     local spent,frame=0,0
     local cancelled=false
+    -- A controller can stall where the navmesh and rays still report free
+    -- space. Temporarily route around the failed stride in this run only.
+    local avoid=run.blockedWalk
+    if avoid and (avoid.expires<=os.clock() or (goal-avoid.p).Magnitude<1.4
+        or (origin-avoid.p).Magnitude<1.4) then avoid=nil end
     local function ray(p,d)
         if cancelled then return end
         spent,frame=spent+1,frame+1
@@ -1891,11 +2085,17 @@ function V.walkNetwork(run,origin,goal,alive)
         return cast(p,d)
     end
     local function floor(q)
+        if avoid and (q-avoid.p).Magnitude<1.4 then return end
         local f=ray(q+up*1.18,up*(-2.36))
         if f and f.Normal.Y>=.76 then return f.Position end
     end
     if not alive() or not floor(origin) or not floor(goal) then return end
     local function straight(a,b)
+        if avoid then
+            local d=b-a
+            local t=math.clamp((avoid.p-a):Dot(d)/math.max(.001,d:Dot(d)),0,1)
+            if (a+d*t-avoid.p).Magnitude<1.4 then return false end
+        end
         return V.walkStrip(a,b,.68,ray) and not cancelled
     end
     local function append(plan,a,b)
@@ -2004,7 +2204,9 @@ function V.walkNetwork(run,origin,goal,alive)
         end
         if not cancelled then return plan end
     end
-    local pitch=2
+    -- Vary the grid on retries so a rail or seam which coincided with every
+    -- sample of a narrow deck does not keep defeating the same search.
+    local pitch=({2,1.45,1.75})[1+(run.retries or 0)%3]
     local gx=math.floor((goal.X-origin.X)/pitch+.5)
     local gz=math.floor((goal.Z-origin.Z)/pitch+.5)
     local function id(x,z) return x*65536+z end
@@ -2074,10 +2276,17 @@ function V.crossNetwork(run,target,goal)
             and (step.p-p).Unit:Dot((nextStep.p-step.p).Unit)>.9985
         local style=plan.direct and (not run.item.steps or run.styleAllowed)
             and V.variation(run,p,step.p,nextStep and goal)
-        local nextCheck=0
+        local nextCheck,lost=0,nil
         local function changed()
             if not alive() then return true end
-            if not grounded(run.h) then return not (style and style.hopping) end
+            if not grounded(run.h) then
+                if style and style.hopping then return false end
+                -- FloorMaterial can flicker at a seam. A brief grace period
+                -- still requires the live strip check on *every* such frame.
+                lost=lost or os.clock()
+                if os.clock()-lost>.12 then return true end
+                nextCheck=0
+            else lost=nil end
             if os.clock()<nextCheck then return false end
             nextCheck=os.clock()+.10
             local p=feet(run.root)
@@ -2147,10 +2356,16 @@ function V.walkApproach(run,target)
     end
     return false
 end
+function V.waypointFloor(a,b)
+    local hit=cast(b+up*1.5,up*(-3))
+    return hit and hit.Normal.Y>.55 or not hit and V.seam(b,flat(b-a),cast)
+end
 function V.navigate(run,target,precise,canDetour)
     local reason = "Unreachable"
     run.seat=target.seat
-    for attempt=1,(target.approach and 1 or 3) do
+    local retry=run.retrying and not target.approach and not target.takeoff and not target.seat and target~=run.via
+    local checkedFrom
+    for attempt=1,((target.approach or retry) and 1 or 3) do
         if not valid(run) then return false,"Cancelled" end
         if run.followChanged and run.followChanged() then return false,"Target moved" end
         if not V.onFloor(run) then return false,"Need ground or seat release" end
@@ -2177,6 +2392,18 @@ function V.navigate(run,target,precise,canDetour)
             if ok or not valid(run) then return ok,msg end
         end
         brake()
+        if retry then
+            -- Re-scan from the actual footing before repeating a failed mesh
+            -- request. Retain the mesh for climbs and other useful detours.
+            checkedFrom=feet(run.root)
+            run.strategyNote="Retry • alternate floor scan"
+            local reached,why=V.crossNetwork(run,target,goal)
+            if reached then return true end
+            if not valid(run) or (run.followChanged and run.followChanged()) then return false,"Path changed" end
+            if why then return false,why end
+            local dest=resolve(target)
+            if not dest or (dest-goal).Magnitude>=2 then return false,"Target moved" end
+        end
         run.phase="Pathfinding"
         run.plan,run.planIndex=nil,nil
         local path
@@ -2198,11 +2425,9 @@ function V.navigate(run,target,precise,canDetour)
                     or (target==run.via and (not human or chance==0 or not target.enabled or not table.find(list,target)))
             end
             run.plan,run.planIndex,run.contact={},2,nil
-            for j,pt in ipairs(pts) do
-                local jump=pt.Action==Enum.PathWaypointAction.Jump
-                run.plan[j]={p=pt.Position,jump=jump}
-                if jump and j>1 then run.plan[j-1].takeoff=true end
-            end
+            -- A mesh jump is a suggestion. A later sweep certifies each
+            -- walking segment, or hands the crossing to the platform planner.
+            for j,pt in ipairs(pts) do run.plan[j]={p=pt.Position} end
             local reached = false
             local n=2
             while n<=#pts do
@@ -2221,17 +2446,19 @@ function V.navigate(run,target,precise,canDetour)
                 local node = pts[n]
                 local climb = node.Label=="Climb"
                 local gap=not climb and grounded(run.h) and V.needsJump(anchor,node.Position)
-                local jump=not climb and (node.Action==Enum.PathWaypointAction.Jump or gap)
-                local unsupported=not climb and not cast(node.Position+up*1.5,up*(-3))
+                local marked=not climb and node.Action==Enum.PathWaypointAction.Jump
+                local unsupported=not climb and not V.waypointFloor(anchor,node.Position)
+                local jump=gap and target.approach and parkour and flat(node.Position-anchor).Magnitude<=5
                 -- Brake one waypoint before a stale navmesh walks off a lip.
                 local after=pts[n+1]
                 if not climb and not jump and after and after.Action==Enum.PathWaypointAction.Walk
                     and after.Label~="Climb" and math.abs(after.Position.Y-node.Position.Y)<1.2
-                    and not cast(after.Position+up*1.5,up*(-3)) then
+                    and not V.waypointFloor(node.Position,after.Position) then
                     unsupported=true
                 end
-                if unsupported or (jump and not parkour) or (gap and (flat(node.Position-anchor).Magnitude>5
-                    or (not target.approach and node.Action==Enum.PathWaypointAction.Walk))) then
+                -- Check for connected floor *before* taking even a short
+                -- mesh jump. Let the measured planner choose the actual lip.
+                if unsupported or (gap and not jump) or (marked and not V.walkStrip(anchor,node.Position,.52)) then
                     reason="Aligning takeoff"
                     reached=false
                     break
@@ -2262,7 +2489,7 @@ function V.navigate(run,target,precise,canDetour)
             if run.via and canDetour then return true,"Detour" end
             local dest = resolve(target)
             if reached and dest and (feet(run.root)-dest).Magnitude <= (precise and 1.6 or 2.8) then return true end
-            if reason=="Aligning takeoff" or reason=="Missed landing" then break end
+            if reason=="Aligning takeoff" or reason=="Missed landing" or reason=="Walk blocked" then break end
             reason = reason or "Endpoint out of reach"
         else
             if path then path:Destroy() end
@@ -2280,7 +2507,7 @@ function V.navigate(run,target,precise,canDetour)
     if not V.onFloor(run) then return false,"No stable launch point" end
     local goal=resolve(target)
     if not goal then return false,"Target unavailable" end
-    if not target.takeoff and not target.seat then
+    if not target.takeoff and not target.seat and (not checkedFrom or (feet(run.root)-checkedFrom).Magnitude>1) then
         local reached,why=V.crossNetwork(run,target,goal)
         if reached then return true end
         if not valid(run) or (run.followChanged and run.followChanged()) then return false,"Path changed" end
@@ -2310,7 +2537,7 @@ function V.navigate(run,target,precise,canDetour)
         end
         local label=run.label
         local visits={}
-        for _=1,(run.item.steps and 2 or 14) do
+        for _=1,(run.item.steps and not run.crossing and 2 or 14) do
             local key=string.format("%.0f/%.0f/%.0f",launchAt.X*.5,launchAt.Y,launchAt.Z*.5)
             if visits[key] then run.parkourIssue="Repeated landing" break end
             visits[key]=true
@@ -2394,7 +2621,7 @@ function V.join(run,steps,first,exclude)
         local n=steps[i]
         if i~=exclude and (not n.jump or V.safeFinish(run.root,n.pos)) then
             local d=(n.pos-here).Magnitude
-            local score=d+(V.settings.entry=="Smart" and (i-first)*1.5 or 0)
+            local score=d+(V.rule(run.item,"entry")=="Smart" and (i-first)*1.5 or 0)
             if i==#steps and i>first+1 then score=score+1 end
             table.insert(candidates,{i=i,score=score})
         end
@@ -2436,57 +2663,232 @@ function V.offset(p,radius)
         if V.openFloor(p,q,1,5) then return q end
     end
 end
-function V.arrive(run,item)
-    if not valid(run) or item.seat or not grounded(run.h) then return end
-    local s=V.settings
-    local p=resolve(item)
-    brake()
-    local look=item.face
-    if s.facing=="Current" then look=nil
-    elseif s.facing=="Target" then look=p and p-feet(run.root)
-    elseif s.facing=="Nearby" then
-        local a=math.random()*math.pi*2
-        look=Vector3.new(math.sin(a),0,math.cos(a))
-    end
-    V.face(run,look)
-    -- Idle is a cancellable final state. Never hold up another routine step.
-    if not human or not s.idle or run.owner.kind then return end
-    local home=feet(run.root)
-    while valid(run) and human and s.idle do
-        run.phase="Idle"
-        say("At "..item.name.." • idle")
-        local untilTime=os.clock()+math.max(.6,V.time(s.idleTime))
-        repeat
-            if not waitFor(run,.2) or not human or not s.idle then return end
-            if not stand(run) then return end
-        until os.clock()>=untilTime
-        if not grounded(run.h) or (feet(run.root)-home).Magnitude>1.4 then return end
-        if math.random(100)<=s.idleChance then
-            local q=V.offset(home,s.idleDistance)
-            if q and (q-home).Magnitude>=.5 and V.openFloor(q,home,1,5) then
-                if math.random(4)==1 then
-                    V.face(run,q-home)
-                    reportHuman("Looked around")
-                else
-                    local v,g,rise=V.motion(run.h)
-                    local leap=math.random(100)<=s.idleJump
-                    local ahead=home+(q-home).Unit*(run.h.WalkSpeed*2*v/g+3)
-                    if leap and V.openFloor(home,ahead,1.4,5.5+rise) then
-                        q=ahead
-                    else leap=false end
-                    if leap then
-                        local step=home+(q-home).Unit
-                        if not V.steer(run,step,false,nil,true) then return end
-                    end
-                    if not V.steer(run,q,leap,nil,true) or not V.openFloor(feet(run.root),home,1,5) then return end
-                    if not V.steer(run,home,false,nil,true) then return end
-                    brake()
-                    reportHuman(leap and "Forward hop and return" or "Stepped away and back")
-                    V.face(run,look)
-                end
+-- Use the game's visible prompts and normal input lifecycle. A prompt remains
+-- owned by one run, including when Stop interrupts the hold.
+V.shownPrompts={}
+function V.releasePrompt(token)
+    local hold=V.holdToken
+    if not hold or token and hold~=token then return end
+    V.holdToken=nil
+    pcall(function() hold.prompt:InputHoldEnd() end)
+end
+function V.watchPrompts()
+    local service=game:GetService("ProximityPromptService")
+    if not service or not service.PromptShown then return end
+    V.promptsAvailable=true
+    listen(service.PromptShown,function(p) V.shownPrompts[p]=true end)
+    listen(service.PromptHidden,function(p)
+        V.shownPrompts[p]=nil
+        if V.holdToken and V.holdToken.prompt==p then V.releasePrompt() end
+    end)
+end
+function V.nearestPrompt(run,seen)
+    local best,distance
+    local arrival=seen and V.rule(run.item,"interactEnd") and resolve(run.item)
+    for p in pairs(V.shownPrompts) do
+        local obj=p.Parent
+        if obj and p.Enabled and (not seen or not seen[p]) then
+            local pos
+            if obj:IsA("Attachment") then pos=obj.WorldPosition
+            elseif obj:IsA("BasePart") then pos=obj.Position
+            elseif obj:IsA("Model") then pos=obj:GetPivot().Position end
+            if pos and (not arrival or flat(pos-arrival).Magnitude>3 or math.abs(pos.Y-arrival.Y)>6) then
+                local d=(pos-run.root.Position).Magnitude
+                if d<=p.MaxActivationDistance and (not best or d<distance) then best,distance=p,d end
             end
         end
     end
+    return best
+end
+function V.usePrompt(run,p)
+    if V.holdToken or not valid(run) or not V.shownPrompts[p] then return false end
+    local token={prompt=p}
+    V.holdToken=token
+    local duration=math.max(p.HoldDuration,V.rule(run.item,"interactHold"))
+    local ok=pcall(function() p:InputHoldBegin() end)
+    if ok then
+        local untilTime=os.clock()+duration
+        while valid(run) and V.holdToken==token and os.clock()<untilTime do
+            if not p.Parent or not p.Enabled then break end
+            Run.Heartbeat:Wait()
+        end
+    end
+    V.releasePrompt(token)
+    return ok and valid(run)
+end
+function V.pathPrompt(run)
+    if not valid(run) or run.arriving or run.recovering or run.flight or run.tween or not grounded(run.h)
+        or V.holdToken or not V.rule(run.item,"interactPath") then return end
+    local pos=resolve(run.item)
+    if pos and V.rule(run.item,"interactEnd") and (pos-feet(run.root)).Magnitude<3 then return end
+    run.usedPrompts=run.usedPrompts or {}
+    local p=V.nearestPrompt(run,run.usedPrompts)
+    if p then
+        run.usedPrompts[p]=true
+        task.spawn(function()
+            if valid(run) and not run.arriving and not run.flight and not run.tween and not run.recovering then
+                brake()
+                V.usePrompt(run,p)
+            end
+        end)
+    end
+end
+function V.endPrompts(run,item)
+    if not V.rule(item,"interactEnd") or not V.promptsAvailable then return end
+    run.phase="Interacting"
+    local count=V.rule(item,"interactCount")
+    for i=1,count do
+        local p,deadline=nil,os.clock()+.65
+        repeat
+            if not valid(run) then return end
+            if not V.holdToken then p=V.nearestPrompt(run) end
+            if not p then Run.Heartbeat:Wait() end
+        until p or os.clock()>=deadline
+        if not p then return end
+        say("Interacting  ·  "..i.."/"..count)
+        if not V.usePrompt(run,p) then return end
+        if i<count and not waitFor(run,.3) then return end
+    end
+end
+
+-- Check the return trip and braking room beyond both ends. Recheck
+-- during a ground step as a platform can move after the first probe.
+function V.idleSafe(a,b,h,leap)
+    local d=flat(b-a)
+    if d.Magnitude<.15 then return false end
+    local margin=math.max(1.25,h.WalkSpeed*.14)
+    return V.openFloor(a-d.Unit*margin,b+d.Unit*margin,1.35,leap or 5)
+end
+function V.idleMove(run,home,look)
+    local r=run.root
+    local forward=V.rule(run.item,"idleForward")
+    local distance=V.rule(run.item,"idleDistance")
+    local dir=forward and r.CFrame and r.CFrame.LookVector
+    local q
+    if forward then
+        if not dir or flat(dir).Magnitude<.05 then return end
+        q=home+flat(dir).Unit*distance
+    else
+        q=V.offset(home,distance)
+    end
+    if not q or (q-home).Magnitude<.49 or not V.idleSafe(home,q,run.h) then return end
+    if not forward and math.random(4)==1 then
+        V.face(run,q-home)
+        reportHuman("Looked around")
+        return
+    end
+    local leap=math.random(100)<=V.rule(run.item,"idleJump")
+    if leap then
+        local v,g,rise=V.motion(run.h)
+        local ahead=home+(q-home).Unit*(run.h.WalkSpeed*2*v/g+3)
+        if V.idleSafe(home,ahead,run.h,5.5+rise) then q=ahead else leap=false end
+    end
+    local function edge()
+        return not grounded(run.h) or not V.idleSafe(home,q,run.h)
+    end
+    if leap and not V.steer(run,home+(q-home).Unit,false,edge,true) then return end
+    local check
+    if not leap then check=edge end
+    if not V.steer(run,q,leap,check,true) or edge() then return end
+    if not V.steer(run,home,false,edge,true) then return end
+    reportHuman(leap and "Forward hop and return" or "Stepped away and back")
+    V.face(run,forward and dir or look)
+end
+function V.pointFacing(item,index)
+    local path=item.steps
+    if not path then return item.face end
+    local delta=item.reverse and -1 or 1
+    local i=index or (item.reverse and 1 or #path)
+    if path[i+delta] then return path[i+delta].pos-path[i].pos end
+    if item.face and not item.reverse then return item.face end
+    return path[i].pos-path[i-delta].pos
+end
+function V.arrive(run,item)
+    if not valid(run) then return end
+    run.arriving=true
+    brake()
+    V.onVisit(item)
+    local p=resolve(item)
+    local look=V.pointFacing(item)
+    local facing=V.rule(item,"facing")
+    if facing=="Current" then look=nil
+    elseif facing=="Target" then look=p and p-feet(run.root)
+    elseif facing=="Nearby" then
+        local a=math.random()*math.pi*2
+        look=Vector3.new(math.sin(a),0,math.cos(a))
+    end
+    if not seated(run.h) and grounded(run.h) then V.face(run,look) end
+    V.endPrompts(run,item)
+    if not valid(run) then return end
+    if V.atDestination then V.atDestination(run,item) end
+    run.arriving,run.usedPrompts=nil,nil
+    -- Idle never delays the next routine step.
+    if item.seat or seated(run.h) or run.owner.kind or not grounded(run.h) then return end
+    local home=feet(run.root)
+    while valid(run) and human and V.rule(item,"idle") do
+        run.phase="Idle"
+        say("At "..item.name.." • idle")
+        local untilTime=os.clock()+math.max(.6,V.time(V.rule(item,"idleTime")))
+        repeat
+            if not waitFor(run,.2) or not human or not V.rule(item,"idle") then return end
+            if not stand(run) then return end
+        until os.clock()>=untilTime
+        if not grounded(run.h) or (feet(run.root)-home).Magnitude>1.4 then return end
+        if math.random(100)<=V.rule(item,"idleChance") then
+            V.idleMove(run,home,look)
+            if not valid(run) then return end
+            brake()
+        end
+    end
+end
+
+-- A frame recorded at the edge may be too early for the current avatar,
+-- or just outside the pad when the floor signal lagged. Keep deliberate
+-- short jumps (including jumps on flat ground). Measure difficult gaps
+-- from the current footing just like a picked platform, without changing
+-- saved points, waits, seats or the reverse playback order.
+function V.recordedJump(run,step)
+    local at=feet(run.root)
+    local from,goal=step.from,step.pos
+    if run.retrying and (at-goal).Magnitude<(at-from).Magnitude and V.safeFinish(run.root,goal) then
+        return V.steer(run,goal,false,nil,true)
+    end
+    local span=flat(goal-from)
+    local function contact(p)
+        local f=cast(p+up*.8,up*(-1.6))
+        if f and f.Normal.Y>.7 and not cast(f.Position+up*.15,up*4.5) then return f.Position end
+    end
+    local landing=contact(goal)
+    if not landing and span.Magnitude>.1 then
+        local d=span.Unit
+        local side=Vector3.new(-d.Z,0,d.X)
+        for _,distance in ipairs({.3,.65,1}) do
+            landing=contact(goal+d*distance) or contact(goal+side*distance) or contact(goal-side*distance)
+            if landing then break end
+        end
+    end
+    if not landing then return false,"Recorded landing unavailable" end
+    local v,g=V.motion(run.h)
+    local disc=v*v-2*g*(landing.Y-from.Y)
+    local range=disc>=0 and run.h.WalkSpeed*(v+math.sqrt(disc))/g or 0
+    local uncertain=not contact(from) or (landing-goal).Magnitude>.1
+        or (span.Magnitude>range*.78 and V.needsJump(from,landing))
+        or run.retrying or run.replanIndex==run.index
+    if parkour and uncertain then
+        run.crossing=true
+        run.strategyNote="Measuring recorded crossing"
+        local ok,msg=V.navigate(run,{pos=landing},true,false)
+        run.crossing=nil
+        return ok,msg
+    end
+    local lip,land,back=V.adjust(run,from,landing,true)
+    local strategy=run.strategy
+    run.strategy=nil
+    if back and V.safeFinish(run.root,back) then V.steer(run,back,false,nil,true,false,nil,false,true) end
+    local ok,msg=V.navigate(run,{pos=lip,takeoff=true},true,false)
+    if not ok then return false,msg end
+    run.strategy=strategy
+    return V.steer(run,land,true,nil,true)
 end
 
 function V.travel(run)
@@ -2498,8 +2900,9 @@ function V.travel(run)
     if not item.steps then
         V.rebind(item)
         local target=item
-        if human and V.settings.radius>0 and not item.seat and resolve(item) then
-            local p=V.offset(resolve(item),V.settings.radius)
+        local radius=V.rule(item,"radius")
+        if human and radius>0 and not item.seat and resolve(item) then
+            local p=V.offset(resolve(item),radius)
             if p then target={pos=p} end
         end
         run.destination=target
@@ -2509,7 +2912,8 @@ function V.travel(run)
     end
     local steps=playback(item)
     run.recorded=steps
-    if not run.entryChecked and (run.nearest or (run.index==1 and V.settings.entry=="Nearest")) then
+    local entry=V.rule(item,"entry")
+    if not run.entryChecked and (run.nearest or (run.index==1 and entry=="Nearest")) then
         run.entryChecked=true
         V.join(run,steps,run.index)
     end
@@ -2523,29 +2927,20 @@ function V.travel(run)
             ok=true
             run.joined=nil
         elseif step.jump then
-            local at=feet(run.root)
-            if run.retrying and (at-step.pos).Magnitude<(at-step.from).Magnitude and V.safeFinish(run.root,step.pos) then
-                ok,msg=V.steer(run,step.pos,false,nil,true)
-            elseif (run.replanIndex==run.index and parkour) or ((run.retries or 0)>=2 and run.retries%2==0) then
-                -- Re-scan from the actual landing instead of using a stale recorded launch forever.
-                ok,msg=V.navigate(run,step,true,false)
-            else
-                local lip,land,back=V.adjust(run,step.from,step.pos,true)
-                local strategy=run.strategy
-                run.strategy=nil
-                if back and V.safeFinish(run.root,back) then V.steer(run,back,false,nil,true,false,nil,false,true) end
-                ok,msg=V.navigate(run,{pos=lip,takeoff=true},true,false)
-                if ok then
-                    run.strategy=strategy
-                    ok,msg=V.steer(run,land,true,nil,true)
-                end
-            end
+            ok,msg=V.recordedJump(run,step)
+        elseif step.takeoff and not (step.wait or step.interval or step.seat)
+            and steps[run.index+1] and steps[run.index+1].jump
+            and (steps[run.index+1].from-step.pos).Magnitude<.1
+            and (V.safeFinish(run.root,step.pos) or not V.waypointFloor(feet(run.root),step.pos)) then
+            -- The next edge already owns the approach. Don't brake twice
+            -- on the lip, or try to reach a stale contact over empty space.
+            ok=true
         else
             local following=steps[run.index+1]
             local safe=not step.takeoff and not step.seat and not (following and following.jump)
             local middle=run.index>=math.max(2,math.ceil(#steps/2))
             local exact=step.takeoff or (following and following.jump) or run.index==#steps
-            local smart=run.index==1 and V.settings.entry=="Smart" and not step.seat
+            local smart=run.index==1 and entry=="Smart" and not step.seat
             run.styleAllowed=safe and not step.wait and (run.index==1 or not steps[run.index-1].jump)
             if smart then run.noTween=true end
             ok,msg=V.walkLeg(run,step,exact,middle and safe)
@@ -2583,6 +2978,8 @@ function V.travel(run)
         end
         run.index=run.index+1
     end
+    if not valid(run) then return false,"Cancelled" end
+    V.arrive(run,item)
     return true
 end
 -- References are resolved at the beginning of a pass. Groups can only
@@ -2884,11 +3281,10 @@ function V.chooseNext(order,previous)
     local s=V.settings
     local positions=(s.peopleRule~="Any" or order=="Random" and s.peopleBias~="None") and V.population()
     local function eligible(r)
-        return r and r.enabled and V.allows(r,positions)
+        return r and r.enabled and resolve(r) and V.allows(r,positions)
     end
-    if order~="Random" or (#V.groups==0 and s.peopleBias=="None") then
+    if order~="Random" or (#V.groups==0 and s.peopleBias=="None" and not s.fairShuffle) then
         V.batch=nil
-        if not positions then return choose(list,order,selected,previous,math.random) end
         if order=="In order" then
             local index=table.find(list,previous) or ((table.find(list,selected) or 1)-1)
             for i=1,#list do
@@ -2936,34 +3332,141 @@ function V.chooseNext(order,previous)
         end
     end
     if #choices==0 then return end
-    if #choices>1 and prior then table.remove(choices,table.find(choices,prior)) end
+    if #choices>1 and prior then
+        local drop=true
+        if s.strictPick and s.peopleBias~="None" then
+            local n=V.nearCount(V.lookup(list,prior[1]),positions) or 0
+            drop=false
+            for _,batch in ipairs(choices) do
+                local other=V.nearCount(V.lookup(list,batch[1]),positions) or 0
+                if batch~=prior and (s.peopleBias=="More" and other>=n or s.peopleBias=="Fewer" and other<=n) then
+                    drop=true break
+                end
+            end
+        end
+        if drop then table.remove(choices,table.find(choices,prior)) end
+    end
     V.batch=choices[V.drawSpot(choices,positions,math.random)]
     return pull()
 end
 
+-- Arrival can leave a live macro with no movement worker.
+-- A saved preference alone never starts idle playback.
+function spawnState.schedule(state,item)
+    if not V.rule(item,"switchRoutes") then state.switchAt=nil
+    elseif not state.switchAt then
+        state.switchAt=os.clock()+(state.switchLeft or math.max(1,V.time(V.rule(item,"switchTime"))))
+        state.switchLeft=nil
+    end
+end
+function V.atDestination(run,item)
+    if run.owner.kind or run~=current then return end
+    run.arrived=true
+    spawnState.schedule(run,item)
+end
+function spawnState.keep(item)
+    return not item.kind and (auto or V.rule(item,"switchRoutes") or V.settings.crowdSwitch or V.keepSessionArmed())
+end
+function spawnState.arm(item,run)
+    if not V.contains(item) or not spawnState.keep(item) then return end
+    if run then spawnState.schedule(run,item) end
+    V.armed={item=item,char=player.Character,arrived=run~=nil,switchAt=run and run.switchAt}
+end
+function spawnState.nextRoute(item)
+    local route=V.chooseNext(mode=="Random" and "Random" or "In order",item)
+    if route and route~=item then return route end
+end
+function spawnState.monitor()
+    local state=current or V.armed
+    if not state or state.item.kind or state.recovering or state.arriving or current and current.owner.kind then return end
+    local item=state.item
+    if not V.contains(item) then stop("Route unavailable") return end
+    if V.armed and not spawnState.keep(item) then
+        V.armed=nil
+        say("Arrived  ·  "..item.name)
+        refresh()
+        return
+    end
+    if state.arrived then
+        spawnState.schedule(state,item)
+        activity.show()
+    end
+    -- Do not interrupt takeoff, landing or a tween to change routes.
+    local h=rig()
+    if not h or not (grounded(h) or seated(h)) or state.flight or state.tween then return end
+    if state.switchAt and os.clock()>=state.switchAt then
+        local nextItem=spawnState.nextRoute(item)
+        if nextItem then start(nextItem) return end
+        state.switchAt=nil
+        spawnState.schedule(state,item)
+        say("No other eligible route • checking again")
+    end
+    if V.settings.crowdSwitch then
+        local alternative=V.crowdSwitch(item)
+        if alternative and alternative~=item then start(alternative) end
+    end
+end
+
 local function saveProgress(run)
     return {item=run.owner,index=run.index,followSample=run.followSample,tried=run.tried,via=run.via,replanIndex=run.replanIndex,
-        queue=run.queue,cursor=run.cursor,pass=run.pass,remaining=run.remaining,completed=run.completed}
+        queue=run.queue,cursor=run.cursor,pass=run.pass,remaining=run.remaining,completed=run.completed,
+        retrying=run.retrying,retries=run.retries}
 end
 local function pause()
-    if not current then return end
-    paused=saveProgress(current)
+    if current then
+        paused=saveProgress(current)
+        paused.switchLeft=current.switchAt and math.max(0,current.switchAt-os.clock())
+    elseif pending then
+        paused=pending.resume or {}
+        paused.item=pending.item
+        paused.waitKind=pending.kind
+        paused.waitLeft=math.max(0,pending.delay-((pending.readyAt and os.clock()-pending.readyAt) or 0))
+    elseif V.armed then
+        paused={item=V.armed.item,armed=V.armed,switchLeft=V.armed.switchAt and math.max(0,V.armed.switchAt-os.clock())}
+    else return end
     cancelRun()
     say("Paused  ·  "..paused.item.name)
     refresh()
+end
+-- Record one event per interrupted life, including a new death while
+-- waiting for the previous countdown. Loading time never counts as a death.
+function spawnState.death()
+    local times=spawnState.deaths
+    times[#times+1]=os.clock()
+    if #times>20 then table.remove(times,1) end
+end
+function spawnState.delay(ticket)
+    if ticket.kind=="start" then return 0 end
+    local s=V.settings
+    local time=ticket.baseDelay
+    local deaths=spawnState.deaths
+    local first=deaths[#deaths-s.deathCount+1]
+    if first and os.clock()-first<=s.deathWindow then
+        if s.deathBoost=="Immediate" then return 0 end
+        if s.deathBoost=="Seconds" then return math.max(0,time-s.deathCut) end
+        if s.deathBoost=="Percent" then return time*(100-s.deathPercent)/100 end
+    end
+    return time
+end
+function spawnState.redrawDelay()
+    if pending and pending.kind~="start" then
+        pending.baseDelay=respawnDelay()
+        pending.delay=spawnState.delay(pending)
+    end
 end
 -- Only Heartbeat advances the waiting ticket. Character events can arrive in
 -- either order relative to health changes and an outstanding path request.
 function spawnState.queue(item,kind,resume)
     cancelRun()
     paused,picking=nil,false
-    spawnState.skip=nil
-    pending={item=item,kind=kind,resume=resume,delay=kind=="start" and 0 or respawnDelay()}
+    pending={item=item,kind=kind,resume=resume,baseDelay=kind=="start" and 0 or respawnDelay()}
+    pending.delay=spawnState.delay(pending)
     say("Waiting for character  ·  "..item.name)
     refresh()
 end
 function spawnState.interrupt(run)
     if current==run and not disposed then
+        spawnState.death()
         if run.flight then
             V.endJump(run,run.h.Health<=0 and "death" or "interrupted")
         elseif run.lastOutcome and run.lastOutcome.fell and run.h.Health<=0 then
@@ -2972,7 +3475,7 @@ function spawnState.interrupt(run)
         end
         -- A new avatar starts from spawn, not a recorded midair takeoff.
         -- Re-scan the interrupted jump on replay instead of repeating a bad takeoff.
-        local policy=V.settings.recovery
+        local policy=V.rule(run.item,"recovery")
         local item=run.owner
         local resume={index=1,followSample=run.followSample,replanIndex=run.index,queue=run.queue,cursor=run.cursor,pass=run.pass}
         if policy=="Resume checkpoint" or policy=="Continue routine" then
@@ -2986,6 +3489,173 @@ function spawnState.interrupt(run)
             resume=nil
         end
         spawnState.queue(item,"restart",resume)
+    end
+end
+function spawnState.loseCharacter()
+    if current then
+        spawnState.interrupt(current)
+    elseif V.armed then
+        local owner=V.armed.item
+        spawnState.death()
+        local policy=V.rule(owner,"recovery")
+        local item=owner
+        if policy=="Next route" or policy=="Random route" then
+            item=V.chooseNext(policy=="Random route" and "Random" or "In order",owner) or owner
+        elseif auto and mode~="Single" then item=V.chooseNext(mode,owner) or owner
+        elseif V.rule(owner,"switchRoutes") and not auto then item=spawnState.nextRoute(owner) or owner end
+        spawnState.queue(item,"idle")
+    elseif pending and pending.living then
+        pending.readyAt,pending.living=nil,nil
+        spawnState.death()
+        pending.delay=spawnState.delay(pending)
+    end
+end
+-- A streamed-out floor is not evidence of a void. The experience tags
+-- a marker on safe footing and orients its front toward the drop.
+function spawnState.recoveryTarget(run,action)
+    local origin=feet(run.root)
+    local best,limit=nil,120
+    local function consider(point,distance,changed,out)
+        if distance>limit then return end
+        local hit=cast(point+up,up*(-5))
+        if not hit or hit.Normal.Y<.75 or cast(hit.Position+up*.2,up*4.8) then return end
+        local goal=hit.Position
+        if (goal-origin).Magnitude>120 then return end
+        if out and (cast(goal+out*3+up,up*(-25)) or cast(goal+up*2,out*3)) then return end
+        best,limit={pos=goal,changed=changed,out=out},distance
+    end
+    if action=="Void" then
+        local tags=game:GetService("CollectionService")
+        if not tags then return end
+        for _,part in ipairs(tags:GetTagged("HeavenlyVoid")) do
+            if part:IsA("BasePart") and part:IsDescendantOf(workspace) then
+                local at,out=part.Position,flat(part.CFrame.LookVector)
+                if out.Magnitude>=.9 then
+                    consider(at,(at-origin).Magnitude,function()
+                        return not part:IsDescendantOf(workspace) or not tags:HasTag(part,"HeavenlyVoid")
+                            or (part.Position-at).Magnitude>.5 or flat(part.CFrame.LookVector):Dot(out.Unit)<.9
+                    end,out.Unit)
+                end
+            end
+        end
+    elseif action=="Enemy" then
+        local function teammate(p)
+            return player.Team and p.Team==player.Team and not player.Neutral and not p.Neutral
+        end
+        for _,p in ipairs(Players:GetPlayers()) do
+            local char=p~=player and not teammate(p) and p.Character
+            local h=char and char:FindFirstChildOfClass("Humanoid")
+            local root=char and char:FindFirstChild("HumanoidRootPart")
+            if h and h.Health>0 and root and root.Parent then
+                local at=root.Position
+                local toward=flat(origin-at)
+                -- Approach from our side without overlapping the other avatar.
+                local point=at+(toward.Magnitude>2.5 and toward.Unit*2.5 or toward)
+                consider(point,(at-run.root.Position).Magnitude,function()
+                    return p.Character~=char or teammate(p) or not root.Parent or h.Health<=0 or (root.Position-at).Magnitude>4
+                end)
+            end
+        end
+    end
+    return best
+end
+function spawnState.approach(run,target,method)
+    local goal=target.pos
+    if method=="Walk" then return V.navigate(run,target,true,false) end
+    if method=="Tween" then
+        if not tweenOn then return false end
+        return V.glide(run,target,goal)
+    end
+    if method~="Teleport" or not valid(run) or run.followChanged() then return false end
+    local delta=goal-feet(run.root)
+    if delta.Magnitude<.2 then return true end
+    if delta.Magnitude>120 then return false end
+    local center=feet(run.root)+up*2.65
+    if workspace:Blockcast(CFrame.new(center),Vector3.new(2,4.8,2),delta,castParams) then return false end
+    run.root.CFrame=run.root.CFrame+delta
+    run.root.AssemblyLinearVelocity=Vector3.zero
+    return waitFor(run,.15) and grounded(run.h) and (feet(run.root)-goal).Magnitude<1.5
+end
+function spawnState.recoveryTrip(run,action)
+    if not grounded(run.h) or seated(run.h) then return false end
+    local target=spawnState.recoveryTarget(run,action)
+    if not target then return false end
+    local method=V.settings.stuckTravel
+    local untilTime=os.clock()+16
+    local oldLabel,oldNoTween=run.label,run.noTween
+    run.recovering,run.label,run.noTween=true,action.." • "..method,true
+    run.followChanged=function()
+        return os.clock()>untilTime or method~=V.settings.stuckTravel or not options.autoRetry or target.changed()
+    end
+    local ok,arrived=pcall(spawnState.approach,run,target,method)
+    local reached=ok and arrived and valid(run) and not run.followChanged()
+    run.followChanged,run.noTween,run.label=nil,oldNoTween,oldLabel
+    run.plan,run.steerTarget=nil,nil
+    if valid(run) then brake() end
+    if reached and target.out then
+        local out=target.out
+        local deadline=os.clock()+.6
+        while valid(run) and grounded(run.h) and os.clock()<deadline and options.autoRetry
+            and not target.changed() and (feet(run.root)-target.pos).Magnitude<3.5 do
+            if cast(target.pos+out*3+up,up*(-25)) or cast(feet(run.root)+up*2,out*1.2) then break end
+            direction=out
+            Run.Heartbeat:Wait()
+        end
+        if valid(run) then brake() end
+    end
+    -- Reaching an enemy or a marker does not prove a reset took place.
+    if reached and valid(run) then waitFor(run,1.5) end
+    run.recovering=nil
+    return not valid(run)
+end
+-- Experiences may implement their own recovery choices with a local
+-- BindableFunction in PlayerGui. An unavailable choice falls through.
+function spawnState.request(run,action)
+    local callback=guiParent:FindFirstChild("HeavenlyMacroRecovery")
+    if not callback then
+        if action=="Reset" then
+            pcall(function() run.h.Health=0 end)
+            return run.h.Health<=0
+        end
+        return spawnState.recoveryTrip(run,action)
+    end
+    if not callback:IsA("BindableFunction") then return false end
+    local done,accepted=false,false
+    local worker=task.spawn(function()
+        if not valid(run) then return end
+        local ok,result=pcall(function() return callback:Invoke(action,run.item.id,run.retries) end)
+        accepted,done=ok and result==true,true
+    end)
+    local deadline=os.clock()+1.5
+    while not done and valid(run) and os.clock()<deadline do Run.Heartbeat:Wait() end
+    if not done and worker and task.cancel then pcall(task.cancel,worker) end
+    return accepted
+end
+function spawnState.recover(run)
+    local s=V.settings
+    if run.retries%s.stuckAfter~=0 then return end
+    local attempted={}
+    for _,action in ipairs({s.stuckFirst,s.stuckSecond,s.stuckThird}) do
+        if not valid(run) or not options.autoRetry then return end
+        if action~="Off" and not attempted[action] then
+            attempted[action]=true
+            if action=="Retry" then return .15 end
+            run.phase="Recovery"
+            say("Stuck  ·  "..action)
+            if action=="Next route" then
+                -- An immediate failure on both routes must still yield.
+                if not waitFor(run,.15) or not options.autoRetry then return end
+                if run.owner.kind=="routine" then
+                    start(run.owner,{queue=run.queue,cursor=run.cursor+1,pass=run.pass})
+                    return
+                end
+                local nextItem=spawnState.nextRoute(run.owner)
+                if nextItem then start(nextItem) return end
+            elseif spawnState.request(run,action) then
+                if valid(run) then waitFor(run,1.5) end
+                if action~="Reset" or not valid(run) then return .15 end
+            end
+        end
     end
 end
 start = function(item,resume)
@@ -3002,11 +3672,11 @@ start = function(item,resume)
         spawnState.queue(item,"start",resume)
         return
     end
-    spawnState.skip=nil
     local run={owner=item,item=item,followSample=resume and resume.followSample,pass=resume and resume.pass or 1,cursor=resume and resume.cursor or 1,
         queue=resume and resume.queue,nearest=resume and resume.nearest,remaining=resume and resume.remaining,
         completed=resume and resume.completed,char=player.Character,h=h,root=root,index=resume and resume.index or 1,
-        tried=resume and resume.tried,via=resume and resume.via,replanIndex=resume and resume.replanIndex}
+        tried=resume and resume.tried,via=resume and resume.via,replanIndex=resume and resume.replanIndex,
+        retrying=resume and resume.retrying,retries=resume and resume.retries,switchLeft=resume and resume.switchLeft}
     if not resume or resume.replanIndex then activity.drift,activity.hop=0,0 end
     activity.show()
     current=run
@@ -3026,9 +3696,10 @@ start = function(item,resume)
             run.retries=(run.retries or 0)+1
             if run.retries>3 and not options.keepTrying then break end
             brake()
-            run.phase="Retry"
             run.plan,run.steerTarget,run.adjustment,run.contact=nil,nil,nil,nil
-            local seconds=({1,2,4,10,20,40})[run.retries] or 60
+            local seconds=spawnState.recover(run) or ({.4,.8,1.6,3,5})[run.retries] or 8
+            if not valid(run) or not options.autoRetry then break end
+            run.phase="Retry"
             local untilTime=os.clock()+seconds
             run.retrying=true
             while valid(run) and options.autoRetry and (run.retries<=3 or options.keepTrying) and os.clock()<untilTime do
@@ -3043,9 +3714,10 @@ start = function(item,resume)
         if current~=run then return end
         if not valid(run) then spawnState.interrupt(run) return end
         cancelRun()
-        if not success then warn("Heavenly Walker",ok) reason="Planner error" end
+        if not success then warn("Heavenly Macro",ok) reason="Planner error" end
         if success and ok then
             if human and not run.tried then reportHuman("No safe midpoint · stayed on route") end
+            spawnState.arm(item,run)
             say("Arrived  ·  "..item.name)
         else
             paused=saveProgress(run)
@@ -3062,23 +3734,42 @@ local function add(item)
     item.name=item.name or ((item.steps and "Walk " or "Point ")..(#list+1))
     item.enabled=true
     item.id=V.uid()
-    if not item.steps and not item.face then V.capture(item) end
+    if not item.face and not item.view then V.capture(item) end
     V.node=nil
     table.insert(list,item)
     selected=item
-    paused=nil
+    -- Saving or copying while paused must not throw away the resume ticket.
     picking=false
-    say("Saved  ·  "..item.name)
+    say((paused and "Paused  ·  " or "").."Saved  ·  "..item.name)
     redraw()
 end
-finishRecord = function()
+-- Commit a replacement only once the new target or recording is valid.
+-- Existing group/routine references, color and per-route rules keep their IDs.
+function V.replaceRoute(item,data)
+    if not table.find(list,item) then say("Original route unavailable") return end
+    if current or paused or pending or V.armed or V.rejoining then say("Stop before replacing a route") return end
+    V.restoreCamera()
+    V.batch,V.node,picking=nil,nil,false
+    item.steps,item.pos,item.part,item.offset=data.steps,data.pos,data.part,data.offset
+    item.seated,item.seat=nil,data.seat
+    if not data.steps then item.reverse=nil end
+    V.capture(item)
+    selected=item
+    V.previewPath()
+    say("Updated  ·  "..item.name)
+    redraw()
+end
+finishRecord = function(save)
     local rec=recording
     if not rec then return end
     recording=nil
     if (rec.steps[#rec.steps].pos-rec.last).Magnitude>.4 then
         table.insert(rec.steps,{pos=rec.last})
     end
-    if #rec.steps>1 then add({steps=rec.steps}) else say("Walk farther before saving") end
+    if rec.replace and not save then say("Interrupted • original walk kept")
+    elseif #rec.steps<2 then say("Walk farther before saving")
+    elseif rec.replace then V.replaceRoute(rec.replace,{steps=rec.steps})
+    else add({steps=rec.steps}) end
     refresh()
 end
 local function sample(rec)
@@ -3102,9 +3793,13 @@ local function sample(rec)
         if not grounded(h) then return end
         rec.exiting=nil
     end
-    if not grounded(h) then
+    -- FloorMaterial can trail Jumping by a frame. Keep the last confirmed
+    -- grounded sample as the lip rather than projecting the moving root down.
+    local rising=h:GetState()==Enum.HumanoidStateType.Jumping
+        or (r.AssemblyLinearVelocity and r.AssemblyLinearVelocity.Y>4)
+    if not grounded(h) or rising then
         rec.air=true
-        if h:GetState()==Enum.HumanoidStateType.Jumping or r.AssemblyLinearVelocity.Y>4 then rec.jumped=true end
+        if rising then rec.jumped=true end
         return
     end
     local pos=feet(r)
@@ -3176,7 +3871,7 @@ local function pick(pos)
         item.part=hit.Instance
         item.offset=item.part.CFrame:PointToObjectSpace(goal)
     end
-    add(item)
+    if type(picking)=="table" then V.replaceRoute(picking.replace,item) else add(item) end
 end
 listen(Input.TouchTapInWorld,function(pos,used) if not used then pick(pos) end end)
 do
@@ -3185,7 +3880,11 @@ local manualKeys={[Enum.KeyCode.W]=true,[Enum.KeyCode.A]=true,[Enum.KeyCode.S]=t
 local finger
 local function override()
     V.restoreCamera()
-    if current or pending then stop("Manual control") end
+    local state=current or pending or V.armed
+    if not state then return end
+    local policy=V.rule(state.item,"manual")
+    if policy=="Stop" then stop("Manual control")
+    elseif policy~="Ignore" then pause() end
 end
 listen(Input.InputBegan,function(i,used)
     if i.UserInputType==Enum.UserInputType.Touch then
@@ -3209,28 +3908,134 @@ listen(Input.InputChanged,function(i)
 end)
 listen(Input.InputEnded,function(i) if finger and finger.input==i then finger=nil end end)
 end
-local function mark(pos)
-    if not marker then
-        marker=make("Part",workspace,{Name="WalkerDestination",Shape=Enum.PartType.Ball,
-            Size=Vector3.new(1,1,1),CanCollide=false,CanTouch=false,CanQuery=false,
-            Anchored=true,Material=Enum.Material.Neon,Color=sky,CastShadow=false})
+-- Local, non-queryable world decorations never enter the walking or picking
+-- raycasts. Reuse the active marker and a bounded window of route geometry.
+V.decor,V.outlines={},{}
+function V.decoration(name,size,frame,color,opacity,shape)
+    V.usedParts=V.usedParts+1
+    local part=V.decor[V.usedParts]
+    if not part then
+        part=make("Part",workspace,{CanCollide=false,CanTouch=false,CanQuery=false,Anchored=true,
+            CastShadow=false,Material=Enum.Material.Neon,Transparency=1})
+        V.decor[V.usedParts]=part
     end
-    marker.Position=pos+Vector3.new(0,.6,0)
+    part.Name=name
+    part.Shape=shape or Enum.PartType.Block
+    part.Size,part.CFrame,part.Color,part.Transparency=size,frame,color,1-opacity
+end
+function V.trimDecor()
+    for i=#V.decor,V.usedParts+1,-1 do V.decor[i]:Destroy() V.decor[i]=nil end
+    for i=#V.outlines,V.usedOutlines+1,-1 do V.outlines[i]:Destroy() V.outlines[i]=nil end
+end
+function V.blockAvatar(pos,look,tint,opacity)
+    local f=flat(look).Unit
+    local right=Vector3.new(-f.Z,0,f.X)
+    local function block(name,x,y,z,w,h,d,color,alpha)
+        local p=pos+right*x+up*y+f*z
+        V.decoration(name,Vector3.new(w,h,d),CFrame.lookAt(p,p+f),color or tint,opacity*alpha)
+    end
+    block("Head",0,4.55,0,1.35,1.1,1.1,white,.56)
+    block("Torso",0,3,0,2,2,1,nil,.55)
+    for _,sign in ipairs({-1,1}) do
+        block("Arm",1.52*sign,3,0,.94,2,1,nil,.38)
+        block("Leg",.51*sign,1,0,.96,2,1,nil,.46)
+        block("Eye",.23*sign,4.63,.56,.13,.2,.06,ink,.94)
+    end
+    block("Facing",0,.1,1.72,.18,.12,2.1,white,.96)
+    for _,sign in ipairs({-1,1}) do
+        local p=pos+up*.1+f*2.43+right*(.32*sign)
+        V.decoration("Arrow",Vector3.new(.2,.13,1),CFrame.lookAt(p,p+f-right*sign),white,opacity)
+    end
+end
+function V.crowdVisual(item,pos)
+    local s=V.settings
+    local path=V.corridor(item,pos)
+    local radius=s.peopleRadius
+    if s.crowdHighlight then
+        local positions=V.displayPopulation()
+        for i,v in ipairs(positions) do
+            if V.inRange(v,path,radius) then
+                local k=V.usedOutlines+1
+                V.usedOutlines=k
+                local highlight=V.outlines[k] or make("Highlight",workspace,{Name="Nearby player",
+                    FillColor=rgb(255,176,98),FillTransparency=.8,OutlineColor=rgb(255,218,143),
+                    DepthMode=Enum.HighlightDepthMode.Occluded})
+                highlight.Adornee=positions.characters[i]
+                V.outlines[k]=highlight
+                if k==16 then break end
+            end
+        end
+    end
+    if not s.crowdBand or not CFrame.fromMatrix then return end
+    local color=rgb(116,233,201)
+    local size=Vector3.new(2,2,2)*radius
+    local first=1
+    if #path>33 then
+        local _,r=rig()
+        local closest=math.huge
+        for i,p in ipairs(path) do
+            local d=r and (p-r.Position).Magnitude or 0
+            if d<closest then first,closest=math.clamp(i-16,1,#path-32),d end
+        end
+    end
+    local last=math.min(#path,first+32)
+    for i=first,last do
+        local a=path[i]
+        -- Spheres close the tube at endpoints and corners.
+        if i==first or i==last or (a-path[i-1]).Magnitude>radius*.45 then
+            V.decoration("Range",size,CFrame.new(a),color,.105,Enum.PartType.Ball)
+        end
+        if i<last then
+            local d=path[i+1]-a
+            if d.Magnitude>.05 and d.Magnitude<=2048 then
+                local x=d.Unit
+                local y=math.abs(x.Y)<.99 and up or Vector3.new(1,0,0)
+                y=(y-x*x:Dot(y)).Unit
+                V.decoration("Route range",Vector3.new(d.Magnitude,size.Y,size.Z),
+                    CFrame.fromMatrix(a+d*.5,x,y),color,.085,Enum.PartType.Cylinder)
+            end
+        end
+    end
 end
 updateMarker=function()
-    local point=resolve(current and (current.via or current.item) or pending and pending.item or selected)
+    V.usedParts,V.usedOutlines=0,0
+    local item=V.camera and V.camera.item or current and (current.via or current.item)
+        or pending and pending.item or V.armed and V.armed.item or selected
+    local point=V.camera and V.camera.at or resolve(item)
     local s=V.settings
-    if point and s.markers~="Off" and (s.markers~="Enabled" or current or pending or selected and selected.enabled) then
-        mark(point)
-        marker.Color=V.color(selected and selected.color)
+    if point then
         local _,r=rig()
-        marker.Transparency=r and (point-r.Position).Magnitude>s.range and 1 or 1-s.alpha*.01
-    elseif marker then marker:Destroy() marker=nil end
+        local d=r and (point-r.Position).Magnitude or 0
+        local visible=V.camera or d<=s.range
+        if visible and s.markers~="Off" and (s.markers~="Enabled" or item.enabled) then
+            local color,alpha=V.color(item.color),s.alpha*.01
+            local look=V.pointFacing(item,V.camera and V.camera.index)
+            if s.avatarMarkers and CFrame.lookAt and look and flat(look).Magnitude>.05 and (d<=40 or V.camera or current) then
+                V.blockAvatar(point,look,color,alpha)
+            else
+                V.decoration("Destination",Vector3.new(1,1,1),CFrame.new(point+up*.6),color,alpha,Enum.PartType.Ball)
+            end
+        end
+        if s.crowdBand or s.crowdHighlight then V.crowdVisual(item,resolve(item) or point) end
+    end
+    V.trimDecor()
 end
 
 local pauseButton=button(controls,"Pause",0,50,.33,function()
     if current and current.phase=="Retry" then current.retryNow=true
-    elseif current then pause()
+    elseif current or pending or V.armed then pause()
+    elseif paused and paused.armed then
+        V.armed=paused.armed
+        V.armed.switchAt=paused.switchLeft and os.clock()+paused.switchLeft
+        paused=nil
+        say("Resumed  ·  "..V.armed.item.name)
+        refresh()
+    elseif paused and paused.waitKind then
+        local progress=paused
+        local kind,left=progress.waitKind,progress.waitLeft
+        progress.waitKind,progress.waitLeft=nil,nil
+        spawnState.queue(progress.item,kind,progress)
+        pending.delay=left
     elseif paused then start(paused.item,paused) end
 end)
 activity.nextButton=button(controls,"Next",.33,50,.33,function()
@@ -3246,17 +4051,23 @@ activity.nextButton=button(controls,"Next",.33,50,.33,function()
         return
     end
     local nextMode=mode=="Random" and mode or "In order"
-    start(V.chooseNext(nextMode,current and current.item or selected))
+    start(V.chooseNext(nextMode,current and current.item or pending and pending.item or paused and paused.item or V.armed and V.armed.item or selected))
 end)
-local record=button(controls,"Record",0,50,.33,function()
-    if recording then finishRecord() return end
+function V.beginRecording(replace)
     local h,r=rig()
-    if #list>=60 then say("Remove a route first") return end
+    if not replace and #list>=60 then say("Remove a route first") return end
+    if current or pending or paused or V.armed or recording or picking or V.rejoining then say("Stop before recording") return end
     if not h or not grounded(h) then say("Stand on solid ground") return end
     stop("Recording")
     local pos=feet(r)
-    recording={steps={{pos=pos}},root=r,last=pos,began=os.clock()}
+    recording={steps={{pos=pos}},root=r,last=pos,began=os.clock(),replace=replace}
+    V.resetEditor()
+    V.open("Routes")
+    if replace then say("Replacing "..replace.name.." • Save walk to apply") end
     refresh()
+end
+local record=button(controls,"Record",0,50,.33,function()
+    if recording then finishRecord(true) else V.beginRecording() end
 end)
 activity.menu=button(controls,"Menu",.66,50,.34,function() V.open("Menu") end)
 activity.peek=button(controls,"Preview",.33,50,.33,function()
@@ -3265,10 +4076,32 @@ activity.peek=button(controls,"Preview",.33,50,.33,function()
 end)
 activity.map=button(controls,"Live path",.33,50,.33,function() V.open("Map") end)
 activity.help=button(controls,"Help",0,50,.33,function() V.open("Help") end)
+-- A single control strip leaves another row of routes visible on short screens.
+function V.fitControls(short)
+    if short==V.short then return end
+    V.short=short
+    local tabsWidth=short and .48 or 1
+    for i,t in ipairs(tabs) do
+        t.button.Position=dim((i-1)*tabsWidth/4,2,0,0)
+        t.button.Size=dim(tabsWidth/4,-4,0,46)
+    end
+    local x,width=short and tabsWidth or 0,short and (1-tabsWidth) or 1
+    for i,col in ipairs({{pauseButton,record,activity.help},{activity.peek,activity.map,activity.nextButton},{activity.menu}}) do
+        for _,b in ipairs(col) do
+            b.Position=dim(x+(i-1)*width/3,2,0,short and 2 or 50)
+            b.Size=dim(width/3,-4,0,42)
+        end
+    end
+    controls.Size=dim(1,-14,0,short and 46 or 92)
+    for _,frame in ipairs({body,prefs,recovery,V.extra}) do
+        frame.Position=UDim2.fromOffset(7,V.viewTop)
+        frame.Size=dim(1,-14,1,-V.viewTop-7)
+    end
+end
 activity.playback=function()
-    local owner=current and current.owner or paused and paused.item or pending and pending.item
+    local owner=current and current.owner or paused and paused.item or pending and pending.item or V.armed and V.armed.item
     local retry=current and current.phase=="Retry" or paused and paused.failed
-    pauseButton.Visible=current~=nil or paused~=nil
+    pauseButton.Visible=current~=nil or paused~=nil or pending~=nil or V.armed~=nil
     pauseButton.Text=retry and "Retry now" or paused and "Resume" or "Pause"
     active(pauseButton,retry or paused~=nil)
     local routine=owner and owner.kind=="routine"
@@ -3284,12 +4117,13 @@ activity.playback=function()
 end
 activity.save=button(body,"Save here",0,0,.33,function()
     local h,r=rig()
+    if picking then say("Finish picking first") return end
     if not h or (not grounded(h) and not h.SeatPart) or recording then say("Stop recording and stand on ground") return end
     add({pos=feet(r),seat=h.SeatPart})
 end)
 local picker=button(body,"Pick target",.33,0,.34,function()
     if recording then say("Save or cancel recording first") return end
-    if current or pending or paused then say("Stop before picking a target") return end
+    if current or pending or paused or V.armed then say("Stop before picking a target") return end
     picking=not picking
     say(picking and "Tap the ground or a platform" or "Selection cancelled")
     refresh()
@@ -3323,11 +4157,11 @@ local showStand=switch(prefs,"Auto stand","Leave unplanned seats",352,function()
     autoStand=not autoStand
     refresh()
 end)
-local showRetry=switch(recovery,"Auto retry","Try again after 1, 2 and 4 seconds",286,function()
+local showRetry=switch(recovery,"Auto retry","Rescan after 0.4, 0.8 and 1.6 seconds",286,function()
     options.autoRetry=not options.autoRetry
     refresh()
 end)
-local showKeep=switch(recovery,"Keep trying","Back off to one retry per minute",350,function()
+local showKeep=switch(recovery,"Keep trying","Continue rescanning every 3–8 seconds",350,function()
     options.keepTrying=not options.keepTrying
     refresh()
 end)
@@ -3337,9 +4171,19 @@ local modeButton=button(recovery,"",0,208,1,function()
     V.batch=nil
     refresh()
 end)
-local showRespawn=switch(recovery,"Start when idle","Also run after an idle respawn",146,function()
+local showRespawn=switch(recovery,"Resume after arrival","Stay armed for respawns until Stop",146,function()
     auto=not auto
-    if not auto and pending and pending.kind=="idle" then pending=nil say("Start cancelled") end
+    if not auto and pending and pending.kind=="idle" and not spawnState.keep(pending.item) then
+        pending=nil
+        say("Start cancelled")
+    end
+    if not auto and V.armed and not spawnState.keep(V.armed.item) then
+        V.armed=nil
+        say("Respawn off")
+    elseif auto and not (current or paused or pending or recording or picking or V.armed or V.rejoining) then
+        spawnState.arm(selected)
+        say(V.armed and "Armed for next respawn" or "Select a route and tap Start")
+    end
     refresh()
 end)
 local function stepper(y,title,adjust)
@@ -3361,7 +4205,7 @@ delayUI.card=round(make("Frame",recovery,{Position=UDim2.fromOffset(2,51),Size=d
 outline(delayUI.card)
 delayUI.row=button(delayUI.card,"",0,3,1,function()
     options.delayEnabled=not options.delayEnabled
-    if pending and pending.kind~="start" then pending.delay=respawnDelay() end
+    spawnState.redrawDelay()
     refresh()
 end)
 delayUI.row.Size=dim(1,-127,0,44)
@@ -3387,7 +4231,7 @@ listen(delayUI.field.FocusLost,function()
         delayUI.value=delayUI.field.Text:lower():gsub("%s",""):gsub("–","-"):gsub("—","-")
         delayUI.help.Text=delayUI.hint
         delayUI.help.TextColor3=subtle
-        if pending and pending.kind~="start" then pending.delay=respawnDelay() end
+        spawnState.redrawDelay()
     else
         delayUI.help.Text="Use 20s or 20s-2m · shorter time first"
         delayUI.help.TextColor3=rgb(255,194,157)
@@ -3415,17 +4259,19 @@ local entry=round(make("TextBox",body,{Position=UDim2.fromOffset(2,91),Size=dim(
     Font=Enum.Font.Gotham,TextSize=14,BackgroundColor3=muted,ClipsDescendants=true}))
 local rename=button(body,"Rename",.65,91,.35,function()
     local s=entry.Text:match("^%s*(.-)%s*$")
-    if selected and #s>0 and #s<=64 then selected.name=s redraw() else say("Select a route and enter a short name") end
+    if selected and #s>0 and #s<=64 and not s:find("%c") then selected.name=s redraw() else say("Select a route and enter a short name") end
 end)
 local function shift(by)
     local i=table.find(list,selected)
-    if i and list[i+by] then list[i],list[i+by]=list[i+by],list[i] redraw() end
+    if i and list[i+by] then list[i],list[i+by]=list[i+by],list[i] V.batch=nil redraw() end
 end
 local earlier=button(body,"Up",0,135,.2,function() shift(-1) end)
 local later=button(body,"Down",.2,135,.25,function() shift(1) end)
 local duplicate=button(body,"Copy",.45,135,.25,function()
+    if recording or picking then say("Finish recording or picking first") return end
     if selected then
         local item=table.clone(selected)
+        if item.rules then item.rules=table.clone(item.rules) end
         local prefix=selected.name:sub(1,58)
         while #prefix>0 and not utf8.len(prefix) do prefix=prefix:sub(1,-2) end
         item.name=prefix.." copy"
@@ -3439,6 +4285,7 @@ end)
 local confirm
 local remove=button(body,"Delete",.7,135,.3,function()
     if not selected then return end
+    if recording or picking then say("Finish recording or picking first") return end
     if V.used(selected.id) then say("Used in "..V.used(selected.id).." • remove there first") return end
     if confirm~=selected then
         confirm=selected
@@ -3446,9 +4293,10 @@ local remove=button(body,"Delete",.7,135,.3,function()
         task.delay(3,function() if not disposed then confirm=nil refresh() end end)
         return
     end
-    if (current and current.item==selected) or (paused and paused.item==selected) or (pending and pending.item==selected) then stop("Removed route") end
+    if (current and current.item==selected) or (paused and paused.item==selected) or (pending and pending.item==selected) or (V.armed and V.armed.item==selected) then stop("Removed route") end
     local i=table.find(list,selected)
     table.remove(list,i)
+    V.batch=nil
     if selected==last then last=nil end
     selected=list[i] or list[#list]
     confirm=nil
@@ -3461,7 +4309,7 @@ end)
 activity.tools=button(body,"Map & path",.5,0,.5,function() V.open("Map") end)
 local showReverse,reverseRow=switch(body,"Reverse playback",nil,0,function()
     if not selected or not selected.steps then return end
-    if (current and current.item==selected) or (paused and paused.item==selected) or (pending and pending.item==selected) then
+    if (current and current.item==selected) or (paused and paused.item==selected) or (pending and pending.item==selected) or (V.armed and V.armed.item==selected) then
         stop("Direction changed")
     end
     selected.reverse=not selected.reverse
@@ -3472,12 +4320,161 @@ local empty=label(body,"",8,47,-18,61)
 empty.TextColor3=subtle
 empty.TextWrapped=true
 local editOpen=false
-local manage=button(body,"Edit",.74,47,.26,function()
+local manage=button(body,"Edit",.58,47,.20,function()
     editOpen=not editOpen
     confirm=nil
     redraw()
 end)
 local rows=make("Frame",body,{BackgroundTransparency=1,Position=UDim2.fromOffset(0,165),Size=dim(1,-3,0,0)})
+-- Selection order is also the order for a new group. Keep route references
+-- here, independent of the group editor and its separate selection.
+function V.resetEditor()
+    V.endReorder(false)
+    V.chosen,V.checkedDelete,V.ruleSection,editOpen,confirm=nil,nil,nil,false,nil
+end
+function V.editable()
+    return not (current or pending or paused or recording or picking or V.armed or V.rejoining)
+end
+function V.markRoute(item)
+    local i=table.find(V.chosen,item)
+    if i then table.remove(V.chosen,i) else table.insert(V.chosen,item) end
+    V.checkedDelete=nil
+    redraw()
+end
+V.selectMany=button(body,"Select",.78,47,.22,function()
+    if not V.editable() then say("Stop before selecting multiple routes") return end
+    V.resetEditor()
+    V.chosen={}
+    say("Tap routes in order to select them")
+    redraw()
+end)
+do
+    local function needSelection()
+        if not V.editable() then say("Stop before editing") return false end
+        if not V.chosen or #V.chosen==0 then say("Tap routes to select them first") return false end
+        return true
+    end
+    local function deleteSelected()
+        if not needSelection() then return end
+        -- Verify every dependency before deleting anything.
+        for _,item in ipairs(V.chosen) do
+            local used=V.used(item.id)
+            if used then say(item.name.." is used in "..used) return end
+            if not table.find(list,item) then say("Selection changed") return end
+        end
+        if not V.checkedDelete or os.clock()>V.checkedDelete then
+            V.checkedDelete=os.clock()+4
+            local expires=V.checkedDelete
+            say("Tap again to delete "..#V.chosen.." routes")
+            task.delay(4,function()
+                if not disposed and V.checkedDelete==expires then V.checkedDelete=nil redraw() end
+            end)
+            redraw()
+            return
+        end
+        local count=#V.chosen
+        for _,item in ipairs(V.chosen) do
+            table.remove(list,table.find(list,item))
+            if item==last then last=nil end
+        end
+        if not table.find(list,selected) then selected=list[1] end
+        V.batch,V.node=nil,nil
+        V.restoreCamera()
+        V.clearPath()
+        V.resetEditor()
+        say("Deleted "..count.." routes")
+        redraw()
+    end
+    V.selection={
+        all=button(body,"All shown",0,0,1/3,function()
+            V.checkedDelete=nil
+            for _,item in ipairs(list) do
+                if item.name:lower():find(V.query,1,true) and not table.find(V.chosen,item) then table.insert(V.chosen,item) end
+            end
+            redraw()
+        end),
+        clear=button(body,"Clear",1/3,0,1/3,function() V.chosen,V.checkedDelete={},nil redraw() end),
+        done=button(body,"Done",2/3,0,1/3,function() V.resetEditor() redraw() say("Selection closed") end),
+        group=button(body,"Group",0,93,1/3,function() if needSelection() then V.open("Make group") end end),
+        rules=button(body,"Rules",1/3,93,1/3,function() if needSelection() then V.open("Rules") end end),
+        delete=button(body,"Delete",2/3,93,1/3,deleteSelected),
+        count=label(body,"",0,47,-10,42),
+    }
+    active(V.selection.done,true)
+    V.selection.delete.TextColor3=rgb(255,179,170)
+    V.selection.count.TextXAlignment=Enum.TextXAlignment.Right
+    V.selection.count.TextColor3=sky
+end
+V.routeRules=button(body,"Point rules",0,181,.5,function() V.open("Rules") end)
+V.routeRules.TextColor3=sky
+V.dragTip=label(body,"Drag ≡ to reorder",0,181,-9,42)
+V.dragTip.TextXAlignment=Enum.TextXAlignment.Right
+V.dragTip.TextSize=12
+V.dragTip.TextColor3=subtle
+
+-- Only a handle can take ownership. Scrolling elsewhere never changes order.
+-- Commit once, on release, and discard the drag if the list or page changes.
+do
+    local grab
+    local function canvasY() return body.CanvasPosition and body.CanvasPosition.Y or 0 end
+    function V.endReorder(commit)
+        local d=grab
+        if not d then return end
+        grab=nil
+        body.ScrollingEnabled=true
+        d.line:Destroy()
+        if commit and d.from~=d.to and list[d.from]==d.item and V.editable() then
+            table.insert(list,d.to,table.remove(list,d.from))
+            selected,V.batch,V.node=d.item,nil,nil
+            say("Moved "..d.item.name.." to "..d.to)
+            redraw()
+        end
+    end
+    local function update()
+        local d=grab
+        local delta=(d.y-d.start)/V.scale.Scale+canvasY()-d.scroll
+        d.to=math.clamp(d.from+math.floor(delta/47+.5),1,#list)
+        d.line.Visible=d.to~=d.from
+        d.line.Position=UDim2.fromOffset(1,(d.to-(d.to<d.from and 1 or 0))*47-4)
+    end
+    function V.dragHandle(item,index,y)
+        local handle=button(rows,"≡",0,y,.16,function() end)
+        handle.TextSize=23
+        handle.Name="Move "..index
+        handle.TextColor3=V.query=="" and sky or subtle
+        handle.InputBegan:Connect(function(i)
+            local mouse=i.UserInputType==Enum.UserInputType.MouseButton1
+            if grab or not (mouse or i.UserInputType==Enum.UserInputType.Touch) then return end
+            if V.query~="" then say("Clear Find to drag routes") return end
+            if not V.editable() then say("Stop before reordering") return end
+            body.ScrollingEnabled=false
+            grab={input=i,mouse=mouse,item=item,from=index,to=index,start=i.Position.Y,y=i.Position.Y,scroll=canvasY(),
+                line=make("Frame",rows,{Size=dim(1,-2,0,3),BackgroundColor3=sky,BorderSizePixel=0,Visible=false,ZIndex=5})}
+        end)
+    end
+    listen(Input.InputChanged,function(i)
+        if not grab or not (grab.input==i or grab.mouse and i.UserInputType==Enum.UserInputType.MouseMovement) then return end
+        grab.y=i.Position.Y
+        update()
+    end)
+    listen(Input.InputEnded,function(i)
+        if grab and (grab.input==i or grab.mouse and i.UserInputType==Enum.UserInputType.MouseButton1) then
+            V.endReorder(i.UserInputState~=Enum.UserInputState.Cancel)
+        end
+    end)
+    if Input.WindowFocusReleased then listen(Input.WindowFocusReleased,function() V.endReorder(false) end) end
+    listen(Run.Heartbeat,function(dt)
+        if not grab or not Vector2 or math.abs(grab.y-grab.start)<6 then return end
+        local y=grab.y-body.AbsolutePosition.Y
+        local h=body.AbsoluteSize.Y
+        local dir=y<24 and -1 or y>h-24 and 1 or 0
+        if dir~=0 then
+            local limit=math.max(0,body.CanvasSize.Y.Offset-h/V.scale.Scale)
+            body.CanvasPosition=Vector2.new(0,math.clamp(canvasY()+dir*math.min(dt,.08)*270,0,limit))
+            update()
+        end
+    end)
+end
 refresh=function()
     showPark(parkour)
     showStand(autoStand)
@@ -3498,7 +4495,7 @@ refresh=function()
         (V.settings.style=="PC" and "Short corrections. Strength sets how far you drift."
         or "Gentle turns. Strength sets how far you drift.")
     active(pickMode,topPick)
-    local busy=V.rejoining or current or paused or pending or recording or picking
+    local busy=V.rejoining or current or paused or pending or V.armed or recording or picking
     local action=(recording or picking) and "Cancel" or busy and "Stop" or "Start"
     if play.Text~=action then
         play.Text=action
@@ -3507,7 +4504,7 @@ refresh=function()
     activity.playback()
     picker.Text=picking and "Cancel pick" or "Pick target"
     active(picker,picking)
-    activity.nextRoute.Visible=#list>1 and not busy
+    activity.nextRoute.Visible=#list>1 and not busy and not V.chosen
     activity.nextRoute.Position=UDim2.fromOffset(2,activity.toolsY or 0)
     activity.nextRoute.Text=mode=="Random" and "Start random" or "Start next"
     local split=activity.nextRoute.Visible and .5 or 0
@@ -3524,21 +4521,31 @@ refresh=function()
     updateMarker()
 end
 redraw=function()
+    V.endReorder(false)
     rows:ClearAllChildren()
     local editor=selected~=nil and editOpen
-    manage.Visible=selected~=nil
+    local selecting=V.chosen~=nil
+    manage.Visible=selected~=nil and not selecting
+    V.selectMany.Visible=manage.Visible
+    for _,o in pairs(V.selection) do o.Visible=selecting end
+    for _,o in ipairs({activity.save,picker,pickMode,quickRow,activity.tools}) do o.Visible=not selecting end
+    if selecting then
+        V.selection.delete.Text=V.checkedDelete and "Sure?" or "Delete"
+        V.selection.count.Text=#V.chosen.." selected"
+    end
     manage.Text=editor and "Done" or "Edit"
     active(manage,editor)
-    for _,o in ipairs({entry,rename,earlier,later,duplicate,remove}) do o.Visible=editor end
+    for _,o in ipairs({entry,rename,earlier,later,duplicate,remove,V.routeRules,V.dragTip}) do o.Visible=editor end
     empty.Visible=selected==nil
-    local y=editor and 182 or 93
+    local y=editor and 228 or selecting and 140 or 93
     local visible={}
     for i,item in ipairs(list) do
         if item.name:lower():find(V.query,1,true) then table.insert(visible,i) end
     end
-    if V.details then V.details.Visible=selected~=nil end
+    if V.details then V.details.Visible=selected~=nil and not selecting end
     if V.search then
         V.search.Visible=#list>0
+        V.search.Size=dim(selecting and .56 or .35,-4,0,42)
         V.search.PlaceholderText="Find  •  "..#visible.." / "..#list
     end
     empty.Visible=#visible==0
@@ -3546,20 +4553,27 @@ redraw=function()
         or "No matching routes. Clear Find to see all routes."
     empty.Position=UDim2.fromOffset(8,#list==0 and 46 or y)
     local bottom=empty.Visible and (#list==0 and 114 or y+65) or y+#visible*47+3
-    reverseRow.Visible=selected~=nil and selected.steps~=nil
+    reverseRow.Visible=not selecting and selected~=nil and selected.steps~=nil
     if reverseRow.Visible then reverseRow.Position=UDim2.fromOffset(2,bottom) bottom=bottom+48 end
     activity.toolsY=bottom
     bottom=bottom+47
     quickRow.Position=UDim2.fromOffset(2,bottom)
-    bottom=bottom+62
+    bottom=selecting and activity.toolsY or bottom+62
     rows.Position=UDim2.fromOffset(0,y)
     if Input:GetFocusedTextBox()~=entry then entry.Text=selected and selected.name or "" end
     for n,index in ipairs(visible) do
         local item=list[index]
-        local row=button(rows,"   "..index.."    "..item.name..(item.reverse and "   REV" or "")..(item.steps and "  ·  "..#item.steps.." steps" or item.seat and "  ·  Seat" or ""),0,(n-1)*47,.78,function()
+        local j=selecting and table.find(V.chosen,item)
+        local on=j or not selecting and selected==item
+        local left=editor and .16 or 0
+        if editor then V.dragHandle(item,index,(n-1)*47) end
+        local caption="   "..index.."    "..item.name..(item.reverse and "   REV" or "")..
+            (item.steps and "  ·  "..#item.steps.." steps" or item.seat and "  ·  Seat" or "")
+        local row=button(rows,caption,left,(n-1)*47,.78-left,function()
+            if selecting then V.markRoute(item) return end
             if paused and paused.failed and not paused.item.kind and paused.item~=item then paused=nil end
             selected=item
-            if not (current or paused or pending or recording or picking) then
+            if V.editable() then
                 say(not item.enabled and "Turn this route on to start" or
                     item.steps and "Start replays this walk. Tap Stop to end." or "Start walks here. Tap Stop to end.")
             end
@@ -3568,24 +4582,28 @@ redraw=function()
             confirm=nil
             redraw()
         end)
+        row.Name="Route "..index
         row.TextXAlignment=Enum.TextXAlignment.Left
-        row.BackgroundColor3=selected==item and selectedBg or muted
+        row.BackgroundColor3=on and selectedBg or muted
         if item.color then row.TextColor3=V.color(item.color) end
-        if selected==item then
+        if on then
             row.BackgroundTransparency=.5
             animate(row,{BackgroundTransparency=0})
             round(make("Frame",row,{BackgroundColor3=V.color(item.color),BorderSizePixel=0,
                 Size=UDim2.fromOffset(3,20),Position=UDim2.fromOffset(1,9)}))
         end
-        local toggle=button(rows,item.enabled and "On" or "Off",.78,(n-1)*47,.22,function()
+        local right=selecting and (j and "✓ "..j or "+") or (item.enabled and "On" or "Off")
+        local toggle=button(rows,right,.78,(n-1)*47,.22,function()
+            if selecting then V.markRoute(item) return end
             item.enabled=not item.enabled
-            if not item.enabled and ((current and (current.item==item or current.item.id==item.id)) or (paused and paused.item==item) or (pending and pending.item==item)) then
+            if not item.enabled and ((current and (current.item==item or current.item.id==item.id)) or (paused and paused.item==item) or (pending and pending.item==item) or (V.armed and V.armed.item==item)) then
                 stop("Route disabled")
             end
             redraw()
         end)
-        toggle.BackgroundColor3=item.enabled and selectedBg or muted
-        toggle.TextColor3=item.enabled and sky or subtle
+        local lit=j or not selecting and item.enabled
+        toggle.BackgroundColor3=lit and selectedBg or muted
+        toggle.TextColor3=lit and sky or subtle
     end
     rows.Size=dim(1,-3,0,#visible*47)
     body.CanvasSize=UDim2.fromOffset(0,bottom+4)
@@ -3600,7 +4618,13 @@ function V.initProfiles()
     local path="Heavenly-"..scope.."-"..tostring(player.UserId or 0)
     local settings=table.clone(V.settings)
     local defaults=table.clone(options)
+    local stuck={"Off","Retry","Next route","Reset","Void","Enemy"}
     local enums={
+        stuckFirst=stuck,stuckSecond=stuck,stuckThird=stuck,stuckTravel={"Walk","Tween","Teleport"},
+        manual={"Pause","Stop","Ignore"},
+        deathBoost={"Off","Immediate","Seconds","Percent"},
+        peopleScope={"Point","Whole route"},peopleFilter={"All","Opponents"},
+        sessionMode={"Off","Rejoin","Server hop"},
         style={"Mobile","PC"},
         peopleBias={"None","Fewer","More"},peopleRule={"Any","At most","At least","Exactly","Range"},
         shutdown={"Off","Rejoin","Server hop"},
@@ -3610,6 +4634,8 @@ function V.initProfiles()
     V.enums=enums
     local limits={peopleRadius={1,250},peopleMin={0,200},peopleMax={0,200},peopleBoost={1,10},intensity={0,150},radius={0,12},idleDistance={.5,3},idleChance={0,100},idleJump={0,100},
         scale={70,135},opacity={35,100},duration={.1,3},range={10,5000},alpha={5,100},
+        deathCount={2,20},deathWindow={5,600},deathCut={1,120},deathPercent={1,100},stuckAfter={1,20},
+        crowdThreshold={0,200},crowdCooldown={1,120},interactCount={1,20},interactHold={-1,30},
         follow={2,60},nearby={1,20},nearMin={2,60},nearMax={2,60},user={V.studio and -9e15 or 0,9e15},delayMax={0,2147483647}}
     local function number(n,a,b)
         assert(type(n)=="number" and n>=a and n<=b,"Number out of range")
@@ -3643,6 +4669,8 @@ function V.initProfiles()
         assert(spawnState.parse(text(t,32)),"Invalid interval")
         return t
     end
+    local integers={deathCount=true,deathWindow=true,deathCut=true,deathPercent=true,stuckAfter=true,
+        crowdThreshold=true,crowdCooldown=true,interactCount=true}
     local function checked(t,base)
         assert(type(t)=="table","Invalid settings")
         local result=table.clone(base)
@@ -3652,6 +4680,12 @@ function V.initProfiles()
                 if type(d)=="boolean" then flag(v)
                 elseif enums[k] then assert(table.find(enums[k],v),"Unknown option")
                 elseif k=="idleTime" then time(v)
+                elseif k=="sessionTime" or k=="switchTime" then
+                    assert(spawnState.parse(time(v))>=(k=="sessionTime" and 10 or 1),"Interval too short")
+                elseif k=="staffIds" then
+                    assert(type(v)=="string" and #v<=512 and not v:find("[^%d, ]"),"Enter numeric IDs separated by commas")
+                elseif integers[k] then integer(v,limits[k][1],limits[k][2])
+                elseif k=="interactHold" then assert(v==-1 or number(v,0,30),"Invalid hold")
                 else local bounds=limits[k] or {0,100} number(v,bounds[1],bounds[2]) end
                 result[k]=v
             end
@@ -3683,7 +4717,8 @@ function V.initProfiles()
     function V.snapshot()
         local rows={}
         for _,r in ipairs(list) do
-            local row=r.steps and {steps={}} or encodeNode(r)
+            local row=r.steps and {steps={},face=V.vec(r.face),view=V.vec(r.view)} or encodeNode(r)
+            if r.rules then row.rules=table.clone(r.rules) end
             for i,n in ipairs(r.steps or {}) do row.steps[i]=encodeNode(n) end
             row.id,row.name,row.enabled,row.reverse,row.color=r.id,r.name,r.enabled,r.reverse,r.color
             rows[#rows+1]=row
@@ -3720,6 +4755,17 @@ function V.initProfiles()
             if r.steps then
                 assert(#array(r.steps,504)>=2 and not r.steps[1].jump,"Invalid recording")
                 for i,n in ipairs(r.steps) do item.steps[i]=node(n) end
+                if r.face then item.face=vec(r.face) end
+                if r.view then item.view=vec(r.view) end
+            end
+            if r.rules~=nil then
+                assert(type(r.rules)=="table","Invalid route rules")
+                local rules=checked(r.rules,settings)
+                for key in pairs(r.rules) do
+                    assert(V.ruleKeys[key],"Unknown point rule")
+                    item.rules=item.rules or {}
+                    item.rules[key]=rules[key]
+                end
             end
             item.id,item.name,item.enabled=r.id,r.name,flag(r.enabled)
             if r.reverse~=nil then item.reverse=flag(r.reverse) end
@@ -3807,6 +4853,8 @@ function V.initProfiles()
         local x=V.validate(decode(raw))
         stop("Loading")
         list,selected,last=x.routes,x.selected,nil
+        if V.resetEditor then V.resetEditor() end
+        V.visits,V.crowdNext,V.crowdCheck={},nil,nil
         V.serial,V.clock,V.learned=x.serial,x.clock,x.learned
         V.groups,V.routines,V.settings=x.groups,x.routines,x.settings
         V.continuous=x.continuous
@@ -3819,7 +4867,6 @@ function V.initProfiles()
         delay,options.delayMax=spawnState.parse(x.delay)
         if V.search then V.search.Text="" end
         if V.applyStyle then V.applyStyle() end
-        if not rig() then spawnState.skip=true end
         redraw()
     end
     -- Compare values, not JSON key order. Learning has its own write queue.
@@ -3870,8 +4917,57 @@ function V.initProfiles()
     local file=path..".json"
     local backup=path..".bak.json"
     local baseline,backed
+    -- A normal LocalScript has no files. Roblox can carry local settings
+    -- between servers in the same experience. Send only the saved autoload
+    -- profile and consume it once. Never transmit code or start a manual Load.
+    local travelKey=path.."-transfer"
+    function V.carryProfile(service)
+        if persistent or V.studio then return end
+        local p=V.lookup(db.profiles,db.auto)
+        if not p then return end
+        local ok=pcall(function()
+            local bytes=http:JSONEncode({version=2,scope=scope,owner=owner,profiles={p},
+                serial=db.serial,auto=p.id,guided=db.guided})
+            service:SetTeleportSetting(travelKey,bytes)
+        end)
+        if ok then V.transferService=service end
+        return ok
+    end
+    function V.clearTransfer()
+        local service=V.transferService
+        V.transferService=nil
+        if service then pcall(function() service:SetTeleportSetting(travelKey,"") end) end
+    end
+    local function applyCatalog(result)
+        db,V.db=result,result
+        local p=V.lookup(db.profiles,db.auto)
+        if p then
+            V.restore(p.data)
+            V.active,V.profile=p.id,p.id
+            saved=copy(edits())
+            say("Loaded "..p.name.." • tap Start")
+        elseif db.loose then
+            V.learned=db.loose
+            for _,e in pairs(V.learned) do V.clock=math.max(V.clock,e.touch) end
+        end
+    end
     function V.boot()
-        if not persistent then return end
+        if not persistent then
+            if not V.studio then
+                local ok,result=pcall(function()
+                    local service=game:GetService("TeleportService")
+                    local raw=service:GetTeleportSetting(travelKey)
+                    if raw and raw~="" then
+                        service:SetTeleportSetting(travelKey,"")
+                        local transfer=verify(raw)
+                        assert(transfer.owner==owner and transfer.auto and #transfer.profiles==1)
+                        return transfer
+                    end
+                end)
+                if ok and result then applyCatalog(result) end
+            end
+            return
+        end
         local found=false
         for _,name in ipairs({file,backup}) do
             local ok,exists=pcall(isfile,name)
@@ -3882,18 +4978,9 @@ function V.initProfiles()
                     return verify(bytes),bytes
                 end)
                 if good then
-                    db,V.db,baseline,backed=result,result,raw,name==backup
+                    baseline,backed=raw,name==backup
                     V.storage=name==file and "On device" or "Recovered backup"
-                    local p=V.lookup(db.profiles,db.auto)
-                    if p then
-                        V.restore(p.data)
-                        V.active,V.profile=p.id,p.id
-                        saved=copy(edits())
-                        say("Loaded "..p.name.." • tap Start")
-                    elseif db.loose then
-                        V.learned=db.loose
-                        for _,e in pairs(V.learned) do V.clock=math.max(V.clock,e.touch) end
-                    end
+                    applyCatalog(result)
                     return
                 end
             end
@@ -4028,17 +5115,19 @@ function V.restoreCamera()
     end)
     V.returnButton.Visible=false
 end
-function V.previewPoint(item,at)
+function V.previewPoint(item,at,index)
     V.restoreCamera()
     local c=workspace.CurrentCamera
     local pos=at or resolve(item)
     if not pos or not c or not c.CFrame or not CFrame.lookAt then say("Camera unavailable") return end
-    local dir=item.view or item.face or c.CFrame.LookVector
+    local dir=item.view or V.pointFacing(item,index) or c.CFrame.LookVector
+    if dir.Magnitude<.05 then dir=c.CFrame.LookVector end
+    dir=dir.Unit
     local focus=pos+up*1.2
     local delta=dir*(-13)+up*6
     local wall=cast(focus,delta)
     local eye=wall and wall.Position-delta.Unit*.6 or focus+delta
-    local d={camera=c,kind=c.CameraType,subject=c.CameraSubject,frame=c.CFrame,
+    local d={camera=c,item=item,index=index,kind=c.CameraType,subject=c.CameraSubject,frame=c.CFrame,
         at=pos,deadline=os.clock()+6+V.settings.duration}
     V.camera=d
     V.returnButton.Visible=true
@@ -4069,7 +5158,7 @@ function V.previewPath()
     local h,root=rig()
     if not item or not h or current or paused or pending or recording or not V.settings.livePath then return end
     local origin=feet(root)
-    local info={item=item,root=root,h=h,origin=origin,reverse=item.reverse,entry=V.settings.entry,
+    local info={item=item,root=root,h=h,origin=origin,reverse=item.reverse,entry=V.rule(item,"entry"),
         endpoint=resolve(item),canJump=parkour}
     local function alive()
         return V.idlePlan==info and not (disposed or current or pending or paused or recording)
@@ -4107,10 +5196,10 @@ function V.previewPath()
                 plan={}
                 for i=2,#points do
                     local p=points[i]
-                    local jump=p.Action==Enum.PathWaypointAction.Jump
-                    local from=points[i-1].Position
-                    if p.Label~="Climb" and (not cast(p.Position+up*1.5,up*(-3))
-                        or jump and not parkour or not jump and V.needsJump(from,p.Position)) then
+                    local from=i==2 and origin or points[i-1].Position
+                    if p.Label~="Climb" and (not V.waypointFloor(from,p.Position)
+                        or V.needsJump(from,p.Position)
+                        or p.Action==Enum.PathWaypointAction.Jump and not V.walkStrip(from,p.Position,.52)) then
                         plan=nil
                         break
                     end
@@ -4118,8 +5207,7 @@ function V.previewPath()
                         Run.Heartbeat:Wait()
                         if not alive() then return end
                     end
-                    if jump and plan[#plan] then plan[#plan].takeoff=true end
-                    plan[#plan+1]={p=p.Position,jump=jump}
+                    plan[#plan+1]={p=p.Position}
                 end
             end
             if not plan then plan=V.walkNetwork(info,origin,goal,alive) end
@@ -4174,14 +5262,14 @@ function V.drawPath(run,root,push)
         push(origin,nil,aim)
         push(run.steerTarget,run.adjustment and "Drift" or "Steer",aim,true)
     end
-    local radius=run.followRadius or (human and not run.recorded and not run.item.steps and not run.item.seat and s.radius or 0)
+    local radius=run.followRadius or (human and not run.recorded and not run.item.steps and not run.item.seat and V.rule(run.item,"radius") or 0)
     local tolerance=run.followTolerance or 0
     if goal then
         local title=run.followCenter and string.format("%.1f ± %.1f",radius,tolerance)
             or run.previewAlive and (not run.done and "Planning" or not run.plan and "No preview" or run.partial and "Partial")
             or "Goal"
         if s.peopleLabels and not run.followCenter then
-            local n=V.nearCount(run.item)
+            local n=V.nearCount(run.item,V.displayPopulation())
             if n then title=title.." • "..n.." nearby" end
         end
         push(goal,title,route)
@@ -4259,7 +5347,7 @@ function V.targets()
         end
     end
     if s.markers~="Off" then
-        local positions=s.peopleLabels and V.population()
+        local positions=s.peopleLabels and V.displayPopulation()
         local linked=false
         for _,item in ipairs(list) do
             if s.markers=="All" or s.markers=="Enabled" and item.enabled or s.markers=="Selected" and item==selected then
@@ -4341,10 +5429,13 @@ function V.project(dt)
     end
 end
 function V.tick()
+    if current and current.item.id and not current.item.kind and not current.arrived
+        and not current.completed and next(V.shownPrompts) then V.pathPrompt(current) end
+    V.sessionTick()
     local s=V.settings
-    if current and s.peopleRule~="Any" and not current.flight and not current.tween
+    if current and s.peopleRule~="Any" and not current.flight and not current.tween and not current.recovering
         and grounded(current.h) and current.item.id and not current.completed and current.phase~="Retry"
-        and (not V.allows(current.item) or current.via and not V.allows(current.via)) then
+        and (not V.allows(current.item,V.displayPopulation()) or current.via and not V.allows(current.via,V.displayPopulation())) then
         stop("Stopped • nearby player limit changed")
     end
     if not V.settings.livePath then
@@ -4353,7 +5444,7 @@ function V.tick()
         local old=V.idlePlan
         local pos=old and resolve(old.item)
         if selected~=V.shownFor or selected and selected.reverse~=V.shownReverse
-            or old and (old.entry~=V.settings.entry or old.canJump~=parkour
+            or old and (old.entry~=V.rule(selected,"entry") or old.canJump~=parkour
             or pos and old.endpoint and (pos-old.endpoint).Magnitude>2 and old.done) then
             V.previewPath()
         elseif old and (not pos or not old.previewAlive()) then V.clearPath() end
@@ -4363,6 +5454,8 @@ function V.tick()
     if V.live and V.extra.Visible and not folded then V.live() end
 end
 function V.clear()
+    V.usedParts,V.usedOutlines=0,0
+    V.trimDecor()
     V.clearPath()
     V.restoreCamera()
     V.pool,V.source={},nil
@@ -4373,16 +5466,50 @@ function V.applyStyle()
     resize()
 end
 
--- Only RNG RollAttacks. Some clients do not expose shutdown notifications,
--- and a client cannot run recovery after Roblox has torn down its scripts.
+-- Timed moves and configured staff joins are active only during playback.
+-- Shutdown notifications are still restricted to RNG RollAttacks.
+function V.keepSessionArmed()
+    return V.requestReconnect and (V.settings.sessionMode~="Off" or V.settings.staffHop)
+end
+function V.endSessionTimers()
+    V.sessionAt,V.sessionRemaining,V.sessionKey=nil,nil,nil
+end
+function V.sessionTick()
+    local s=V.settings
+    if not V.requestReconnect or s.sessionMode=="Off" then V.endSessionTimers() return end
+    if paused then
+        if V.sessionAt then V.sessionRemaining=math.max(0,V.sessionAt-os.clock()) V.sessionAt=nil end
+        return
+    end
+    if not current and not V.armed and not pending then V.endSessionTimers() return end
+    local key=s.sessionMode.."/"..s.sessionTime
+    if key~=V.sessionKey then V.endSessionTimers() V.sessionKey=key end
+    if not V.sessionAt then
+        V.sessionAt=os.clock()+(V.sessionRemaining or V.time(s.sessionTime))
+        V.sessionRemaining=nil
+    end
+    if os.clock()>=V.sessionAt then V.requestReconnect(s.sessionMode,"Timer") end
+end
+function V.staffJoined(p)
+    if not V.settings.staffHop or not V.requestReconnect or p==player or disposed
+        or not (current or V.armed or pending) then return end
+    local matches=p.GetAttribute and p:GetAttribute("Staff")==true
+    for token in V.settings.staffIds:gmatch("%d+") do
+        if tonumber(token)==p.UserId then matches=true break end
+    end
+    if matches then V.requestReconnect("Server hop","Staff joined") end
+end
 function V.initReconnect()
     V.rng=game.GameId==10768634654
-    if not V.rng or V.studio then return end
+    if V.studio then return end
     local place=game.PlaceId
     local service=game:GetService("TeleportService")
     if not service then return end
     local function active(t)
-        return not disposed and V.rejoining==t and V.settings.shutdown==t.mode and gui.Parent==guiParent
+        return not disposed and V.rejoining==t and gui.Parent==guiParent and (
+            t.source=="Timer" and V.settings.sessionMode==t.mode
+            or t.source=="Staff joined" and V.settings.staffHop
+            or t.source=="Server closing" and V.settings.shutdown==t.mode)
     end
     local function otherServer()
         local url="https://games.roblox.com/v1/games/"..place.."/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=10"
@@ -4395,10 +5522,11 @@ function V.initReconnect()
     local attempt
     local function failed(t)
         if not active(t) or not t.inFlight then return end
+        V.clearTransfer()
         t.inFlight=false
         if t.tries>=3 then
             V.rejoining=nil
-            say("Rejoin failed • open RNG RollAttacks again")
+            say("Rejoin failed • open the experience again")
             refresh()
         else
             say("Rejoin failed • retry in "..(t.tries*3).."s")
@@ -4410,7 +5538,8 @@ function V.initReconnect()
         t.tries=t.tries+1
         local id=t.tries==1 and t.server
         t.inFlight=true
-        say(id and "Joining a different server" or "Rejoining RNG RollAttacks")
+        say(id and "Joining a different server" or "Rejoining this place")
+        if V.carryProfile(service)==false then say("Joining • profile transfer unavailable") end
         local ok=pcall(function()
             if id then service:TeleportToPlaceInstance(place,id,player)
             else service:Teleport(place,player) end
@@ -4422,6 +5551,31 @@ function V.initReconnect()
             if who==player and dest==place and V.rejoining then failed(V.rejoining) end
         end)
     end
+    function V.requestReconnect(mode,source)
+        if disposed or V.rejoining or mode=="Off" then return end
+        local t={mode=mode,source=source,tries=0}
+        stop(source.." • "..mode.." in 3s")
+        V.rejoining=t
+        refresh()
+        if mode=="Server hop" then
+            task.spawn(function()
+                if not active(t) then return end
+                local found,id=pcall(otherServer)
+                if found and active(t) then t.server=id end
+            end)
+        end
+        task.delay(3,function() attempt(t) end)
+    end
+    if Players.PlayerAdded then
+        listen(Players.PlayerAdded,function(p)
+            V.staffJoined(p)
+            -- Attributes set by a server join handler may replicate a little later.
+            if V.settings.staffHop and not V.rejoining and (current or V.armed or pending) then
+                task.delay(2,function() if p.Parent==Players then V.staffJoined(p) end end)
+            end
+        end)
+    end
+    if not V.rng then return end
     local function getCode() return game:GetService("GuiService"):GetErrorCode().Value end
     local lastCode
     local function notice(message)
@@ -4435,18 +5589,7 @@ function V.initReconnect()
         -- kicks, idle disconnects, network errors and manual exits.
         if code~=288 and code~=274 then return end
         lastCode=code
-        local t={mode=mode,tries=0}
-        stop("Server closing • "..mode.." in 3s")
-        V.rejoining=t
-        refresh()
-        if mode=="Server hop" then
-            task.spawn(function()
-                if not active(t) then return end
-                local found,id=pcall(otherServer)
-                if found and active(t) then t.server=id end
-            end)
-        end
-        task.delay(3,function() attempt(t) end)
+        V.requestReconnect(mode,"Server closing")
     end
     local eventAvailable=pcall(function()
         listen(game:GetService("GuiService").ErrorMessageChanged,notice)
@@ -4487,7 +5630,7 @@ function V.initUI()
         if Vector2 then body.CanvasPosition=Vector2.new(0,0) end
         redraw()
     end)
-    V.details=button(body,"Details",.47,47,.27,function() V.open("Editor") end)
+    V.details=button(body,"Details",.35,47,.23,function() V.open("Editor") end)
     V.details.TextColor3=sky
     V.policy=button(recovery,"Recovery policy",0,417,1,function() V.open("Recovery") end)
     recovery.CanvasSize=UDim2.fromOffset(0,467)
@@ -4497,11 +5640,24 @@ function V.initUI()
         local ok,err=pcall(fn)
         if not ok then say(tostring(err):match("[^:]+$") or "Could not finish") end
     end
+    local icons={
+        ["Global rules"]="Rules",["Point rules"]="Rules",["Nearby players"]="Follow",["Map & path"]="Map",
+        Recordings="Routes",Groups="Profiles",Routines="Routes",Recovery="Cycle",Respawn="Clock",
+        Sessions="Cycle",Interactions="Touch",Appearance="Rules",Diagnostics="Motion",["Help & quick tour"]="Help",
+    }
     local function row(...)
         local cells={...}
         local n=#cells
         for i,v in ipairs(cells) do
             local b=button(page,v[1],(i-1)/n,y,1/n,function() invoke(v[2]) end)
+            if V.page=="Menu" then
+                local key=icons[v[1]] or "Cycle"
+                b.Name=v[1]
+                b.Text=""
+                V.icon(b,key,dim(0,10,.5,-8))
+                local caption=label(b,v[1],34,0,-38,42)
+                caption.TextSize=13
+            end
             if v[3] then active(b,true) end
             if v[4] then b.TextColor3=rgb(255,179,170) end
         end
@@ -4604,7 +5760,7 @@ function V.initUI()
         local p=V.page
         local shown=p=="Routes" and body or p=="Motion" and prefs or p=="Respawn" and recovery or page
         for _,v in ipairs({body,prefs,recovery,page}) do v.Visible=not folded and v==shown end
-        local category=({Players="Follow",Editor="Routes",Variation="Motion",Transfer="Profiles"})[p] or p
+        local category=({Players="Follow",Editor="Routes",Rules="Routes",["Make group"]="Routes",Variation="Motion",Transfer="Profiles"})[p] or p
         for _,v in ipairs(tabs) do
             local on=v.name==category
             local color=on and sky or subtle
@@ -4618,7 +5774,9 @@ function V.initUI()
         return shown
     end
     function V.open(p)
-        if V.page~=p then V.multi={} end
+        V.endReorder(false)
+        if V.page~=p then V.multi={} V.checkedDelete=nil V.ruleSection=nil end
+        if V.chosen and p~="Rules" and p~="Routes" and p~="Make group" then V.resetEditor() end
         V.page=p
         V.filter=nil
         V.confirm=nil
@@ -4627,16 +5785,19 @@ function V.initUI()
         local target=V.showPage()
         if target==page then V.paint() return end
         if Vector2 then target.CanvasPosition=Vector2.new(0,0) end
-        target.Position=UDim2.fromOffset(13,189)
-        animate(target,{Position=UDim2.fromOffset(7,189)},.15)
+        target.Position=UDim2.fromOffset(13,V.viewTop)
+        animate(target,{Position=UDim2.fromOffset(7,V.viewTop)},.15)
         if target==body then redraw() end
     end
     local function home()
-        title("Route tools")
-        row({"Nearby players",showPage("Nearby players")})
+        title("Heavenly Macro   /   Routes")
+        if selected then row({"Global rules",showPage("Global rules")},{"Point rules",showPage("Rules")})
+        else row({"Global rules",showPage("Global rules")}) end
+        row({"Nearby players",showPage("Nearby players")},{"Interactions",showPage("Interactions")})
+        row({"Sessions",showPage("Sessions")})
         row({"Map & path",showPage("Map")},{"Recordings",routes})
         row({"Groups",showPage("Groups")},{"Routines",showPage("Routines")})
-        title("Settings")
+        title("Playback & settings")
         if V.rng then row({"RNG RollAttacks • server shutdown",showPage("Server shutdown")}) end
         row({"Recovery",showPage("Recovery")},{"Respawn",showPage("Respawn")})
         row({"Appearance",showPage("Appearance")},{"Diagnostics",showPage("Diagnostics")})
@@ -4646,14 +5807,21 @@ function V.initUI()
     local function people()
         local s=V.settings
         local summary=note("",58)
-        local function changed() V.batch=nil again() end
+        local function changed() V.batch,V.crowdNext,V.crowdCheck=nil,nil,nil again() end
+        cycle("Area",s,"peopleScope",V.enums.peopleScope,changed)
+        cycle("Count",s,"peopleFilter",V.enums.peopleFilter,changed)
+        note(s.peopleScope=="Point" and "Count each living player once near the destination." or
+            "Count along recorded segments, or the direct line from you to a single point. A detour around an obstacle may differ.")
+        if s.peopleFilter=="Opponents" then note("Excludes non-neutral teammates. Games without teams count everyone else.") end
         title("Nearby radius • 1 to 250 studs")
         field("Radius in studs",s.peopleRadius,function(text)
             local n=tonumber(text)
             assert(n and n%1==0 and n>=1 and n<=250,"Enter a radius from 1 to 250")
             if n~=s.peopleRadius then s.peopleRadius=n changed() end
         end)
-        note("Counts other living players near each destination, including the last point of a recording. Players missing from your client cannot be counted.")
+        toggle("Show radius on route",s,"crowdBand")
+        toggle("Highlight nearby players",s,"crowdHighlight")
+        note("Shows the active or selected route. Only players loaded on this client count.")
         cycle("Allow",s,"peopleRule",V.enums.peopleRule,changed)
         if s.peopleRule=="At least" or s.peopleRule=="Exactly" or s.peopleRule=="Range" then
             step(s.peopleRule=="Exactly" and "Players" or "Minimum",s,"peopleMin",0,200,1,function()
@@ -4665,16 +5833,28 @@ function V.initUI()
                 if s.peopleMax<s.peopleMin then s.peopleMin=s.peopleMax changed() end
             end)
         end
-        note("Limits apply to Start, Next, detours and routine destinations. If the count changes on the way, walking stops on stable ground.")
+        note("Limits apply to Start, Next, detours and routine destinations. If the limit is broken and no alternative qualifies, movement stops on stable ground.")
         title("Random playback")
         cycle("Prefer",s,"peopleBias",V.enums.peopleBias,changed)
         if s.peopleBias~="None" then
-            step("Boost ×",s,"peopleBoost",1,10,1)
-            note("At 4×, the best match is four times as likely as the least preferred spot. Ties are equal. Groups use their first eligible point.")
+            toggle("Only pick the best count",s,"strictPick",changed)
+            if not s.strictPick then
+                step("Boost ×",s,"peopleBoost",1,10,1)
+                note("At 4×, the best match gets four times the weight of the least preferred spot. Groups use their first eligible point.")
+            end
+        end
+        toggle("Fair shuffle",s,"fairShuffle",changed)
+        note("Reduce the odds for recent visits. More frequent stops get less weight.")
+        title("While moving or armed")
+        toggle("Switch when count changes",s,"crowdSwitch",changed)
+        if s.crowdSwitch then
+            step(s.peopleBias=="More" and "Switch below" or "Switch above",s,"crowdThreshold",0,200,1)
+            step("Cooldown • s",s,"crowdCooldown",1,120,1)
+            note("Switch to a better enabled route on solid ground. Prefer More seeks crowds. Other modes seek fewer players. Routines keep their order.")
         end
         toggle("Show counts on map",s,"peopleLabels")
         row({"Pick matching spot",function()
-            assert(not (current or pending or paused or picking or recording),"Stop first")
+            assert(not (current or V.armed or pending or paused or picking or recording),"Stop first")
             V.batch=nil
             local item=V.chooseNext("Random")
             assert(item and resolve(item),"No enabled spots match")
@@ -4684,7 +5864,7 @@ function V.initUI()
         end,true})
         note("Pick selects a route without walking. Use Start random on Routes for a new weighted choice. In order keeps your ordering.")
         V.live=function()
-            local positions=V.population()
+            local positions=V.displayPopulation()
             local n=selected and V.nearCount(selected,positions)
             local count=0
             for _,item in ipairs(list) do
@@ -4693,6 +5873,63 @@ function V.initUI()
             summary.Text=(n and (selected.name.." • "..n.." nearby") or "Select a spot on Routes")..
                 "\n"..count.." eligible • within "..s.peopleRadius.." studs"
         end
+    end
+    local function interactions()
+        local s=V.settings
+        title("Visible proximity prompts")
+        toggle("Interact on the way",s,"interactPath")
+        toggle("Interact on arrival",s,"interactEnd")
+        step("Arrival attempts",s,"interactCount",1,20,1)
+        note("Try the nearest available prompt. Each door or chest is tried once along the way. Arrival attempts are separate and stop if no prompt remains.")
+        title("Hold time • seconds")
+        row({"Default",function() s.interactHold=-1 again() end,s.interactHold==-1},
+            {"Instant",function() s.interactHold=0 again() end,s.interactHold==0})
+        field("Seconds",s.interactHold==-1 and "Default" or s.interactHold,function(t)
+            if t=="Default" then s.interactHold=-1 return end
+            local n=tonumber(t)
+            assert(n and n>=0 and n<=30,"Enter 0 to 30 seconds")
+            s.interactHold=n again()
+        end)
+        note("Instant works when the game allows a tap. A required hold always takes priority. Stop releases the prompt.")
+        if not V.promptsAvailable then note("This client has no prompt service.") end
+    end
+    local function sessions()
+        local s=V.settings
+        title("On profile autoload")
+        toggle("Start playback automatically",s,"autoStart")
+        note("Save this setting, then set that profile to Autoload. The next time Heavenly Macro runs here, it starts the saved route or a Random pick. Manual Load stays idle.")
+        row({"Manage profiles",showPage("Profiles")})
+        title("During active playback")
+        if not V.requestReconnect then
+            note("Server travel is unavailable here. Test it in a published place outside Studio.")
+        end
+        local function changed()
+            if V.rejoining and V.rejoining.source~="Server closing" then V.rejoining=nil refresh() end
+            V.endSessionTimers()
+            again()
+        end
+        cycle("On timer",s,"sessionMode",V.enums.sessionMode,changed)
+        if s.sessionMode~="Off" then
+            field("20m or 20m-40m",s.sessionTime,function(t)
+                assert(spawnState.parse(checkInterval(t))>=10,"Choose at least 10 seconds")
+                if t~=s.sessionTime then s.sessionTime=t changed() end
+            end)
+            local counter=note("",40)
+            V.live=function()
+                counter.Text=V.sessionAt and ("Time left   •   "..spawnState.format(math.max(0,math.ceil(V.sessionAt-os.clock()))))
+                    or "Timer runs during playback."
+            end
+        end
+        toggle("Hop on staff join",s,"staffHop",changed)
+        if s.staffHop then
+            field("User IDs, separated by commas",s.staffIds,function(t)
+                assert(#t<=512 and not t:find("[^%d, ]"),"Enter numeric IDs separated by commas")
+                s.staffIds=t
+            end)
+            note("Watch new arrivals matching these user IDs or a Staff attribute set to true by the experience.")
+        end
+        note("Stop cancels the three-second countdown. Server hop falls back to matchmaking if no public slot is found. The script must be available on the new server.")
+        note("Without file storage, the macro asks Roblox to carry the saved Autoload profile during this transfer. Export your other profiles before leaving.")
     end
     local function guide()
         local step=V.guideStep or 1
@@ -4738,7 +5975,8 @@ function V.initUI()
                 note("Load replaces this workspace. Update replaces the saved copy. Neither starts a walk.")
                 local toggleName=p.id==V.db.auto and "Disable autoload" or "Autoload"
                 row({toggleName,action(toggleName),p.id==V.db.auto},{"Delete",confirmAction("Delete "..p.name,action("Delete")),false,true})
-                note("Autoload opens this profile the next time the script runs on this device.")
+                note("Autoload on launch   •   "..(V.validate(game:GetService("HttpService"):JSONDecode(p.data)).settings.autoStart and "Starts playback" or "Loads only"))
+                row({"Autostart & sessions",showPage("Sessions")})
                 row({"Rename",action("Rename")},{"Duplicate",action("Duplicate")})
             end
         end
@@ -4760,6 +5998,183 @@ function V.initUI()
             V.open("Profiles")
         end})
     end
+    local function makeGroup()
+        local chosen=V.chosen
+        if not chosen or #chosen==0 then note("Select routes first.") return end
+        title("Selection   •   "..#chosen.." in tap order")
+        local name=field("Group name","Group "..(#V.groups+1))
+        local function save(group)
+            assert(V.editable(),"Stop before editing")
+            local keys=group and table.clone(group.items) or {}
+            for _,item in ipairs(chosen) do
+                assert(table.find(list,item),"Selection changed")
+                if not table.find(keys,item.id) then keys[#keys+1]=item.id end
+            end
+            assert(#keys<=60,"Group full")
+            if not group then
+                assert(#V.groups<40,"Group limit reached")
+                local text=name.Text:match("^%s*(.-)%s*$")
+                assert(#text>0 and #text<=64 and not text:find("%c"),"Enter 1 to 64 characters")
+                group={id=V.uid(),name=text,shuffle=false}
+                table.insert(V.groups,group)
+            end
+            group.items=keys
+            V.group,V.batch,V.seq=group.id,nil,nil
+            V.resetEditor()
+            V.open("Groups")
+            say("Saved "..group.name.." • "..#keys.." routes")
+        end
+        row({"Create group",function() save() end,true})
+        if #V.groups>0 then
+            title("Or add to a group")
+            for _,g in ipairs(V.groups) do row({"+  "..g.name,function() save(g) end}) end
+        end
+        title("Selected routes")
+        for i,item in ipairs(chosen) do note(i.."    "..item.name) end
+    end
+    local function rules(global)
+        local items=V.chosen or {selected}
+        if not global and #items==0 then note("Select a route first.") return end
+        local section=V.ruleSection or "Arrival"
+        local function tab(name)
+            return {name,function() V.ruleSection=name V.paint() end,section==name}
+        end
+        title(global and "Defaults for all routes" or #items==1 and items[1].name or #items.." selected routes")
+        row(tab("Arrival"),tab("Idle"),tab("Interact"),tab("Playback"))
+        if not global then note("Edit a value to override it. Tap Use global to follow the default.") end
+        local function display(v)
+            if type(v)=="boolean" then return v and "On" or "Off" end
+            return tostring(v)
+        end
+        local function checkTargets()
+            if global then return end
+            assert(V.editable(),"Stop before editing point rules")
+            for _,item in ipairs(items) do assert(table.find(list,item),"Selection changed") end
+        end
+        local function control(key,text,lo,hi)
+            local default=V.settings[key]
+            local choices=V.enums[key] or type(default)=="boolean" and {false,true}
+            local value,mixed
+            if global then value=default
+            else
+                for i,item in ipairs(items) do
+                    local v=item.rules and item.rules[key]
+                    if i==1 then value=v elseif v~=value then mixed=true end
+                end
+            end
+            local function apply(v)
+                checkTargets()
+                if global then V.settings[key]=v
+                else for _,item in ipairs(items) do V.setRule(item,key,v) end end
+                value,mixed=v,false
+                say(text.." • "..(v==nil and "Use global" or display(v)))
+            end
+            local function shown()
+                if mixed then return "Mixed" end
+                if value==nil then return "Global • "..display(default) end
+                return display(value)
+            end
+            title(text)
+            local width=global and 1 or .62
+            local editor,reset
+            local function render()
+                if choices then
+                    editor.TextWrapped=true
+                    editor.TextTruncate=Enum.TextTruncate.None
+                    editor.Text=shown().."   ›"
+                    editor.TextColor3=(global or value~=nil and not mixed) and sky or subtle
+                else
+                    editor.PlaceholderText=shown()
+                    editor.Text=(mixed or value==nil) and "" or display(value)
+                end
+                if reset then active(reset,not mixed and value==nil) end
+            end
+            if choices then
+                editor=button(page,"",0,y,width,function()
+                    invoke(function()
+                        local currentValue=value
+                        if mixed or value==nil then currentValue=default end
+                        local i=table.find(choices,currentValue) or 0
+                        apply(choices[i%#choices+1])
+                        render()
+                    end)
+                end)
+            else
+                editor=round(make("TextBox",page,{Position=UDim2.fromOffset(2,y),Size=dim(width,-4,0,42),
+                    TextColor3=white,PlaceholderColor3=subtle,TextSize=13,Font=Enum.Font.Gotham,
+                    BackgroundColor3=ink,ClearTextOnFocus=false,ClipsDescendants=true}))
+                outline(editor,.66)
+                editor.FocusLost:Connect(function()
+                    if not editor.Parent then return end
+                    invoke(function()
+                        local t=editor.Text:match("^%s*(.-)%s*$")
+                        if t=="" then return end
+                        if lo then
+                            local n=tonumber(t)
+                            assert(n and (n>=lo and n<=hi or key=="interactHold" and n==-1),"Enter "..lo.." to "..hi)
+                            assert(key~="interactCount" or n%1==0,"Enter a whole count")
+                            apply(n)
+                        else
+                            local interval=checkInterval(t)
+                            assert(key~="switchTime" or spawnState.parse(interval)>=1,"Use at least 1s")
+                            apply(interval)
+                        end
+                    end)
+                    render()
+                end)
+            end
+            editor.Name=key
+            if not global then
+                reset=button(page,"Use global",width,y,1-width,function()
+                    invoke(function() if mixed or value~=nil then apply(nil) render() end end)
+                end)
+                reset.Name="Inherit "..key
+            end
+            render()
+            y=y+46
+        end
+        if section=="Arrival" then
+            control("captureCamera","Save camera direction")
+            if not global then note("Turning this on saves the current view. Turning it off clears the saved view.") end
+            control("facing","Facing on arrival")
+            control("radius","Human Mode radius • 0 to 12 studs",0,12)
+        elseif section=="Idle" then
+            note("Turn on Human Mode under Motion. Idle movement skips unsafe ground and routine steps.")
+            control("idle","Move after arrival")
+            control("idleForward","Move in facing direction")
+            control("idleTime","Wait • e.g. 8s or 5s-1m")
+            control("idleDistance","Step length • 0.5 to 3 studs",.5,3)
+            control("idleChance","Move chance %",0,100)
+            control("idleJump","Hop chance %",0,100)
+        elseif section=="Interact" then
+            control("interactPath","Interact along the route")
+            control("interactEnd","Interact on arrival")
+            control("interactCount","Arrival repeats • 1 to 20",1,20)
+            control("interactHold","Hold seconds • 0 to 30 or -1",0,30)
+            note("Use -1 for the prompt duration. Shorter holds still respect the required time.")
+            if global then row({"Interactions",showPage("Interactions")}) end
+        else
+            control("manual","Manual movement")
+            control("entry","Recording entry")
+            control("recovery","After death")
+            control("switchRoutes","Switch routes on a timer")
+            control("switchTime","Interval • e.g. 1m-3m")
+            if global then row({"Recovery",showPage("Recovery")}) end
+        end
+        if not global then
+            row({"Clear all overrides",confirmAction("Clear all point rules",function()
+                checkTargets()
+                for _,item in ipairs(items) do
+                    for key in pairs(V.ruleKeys) do
+                        if item.rules and item.rules[key]~=nil then V.setRule(item,key,nil) end
+                    end
+                end
+                say("Using global rules")
+                again()
+            end),false,true})
+        end
+        row({"Back to routes",routes})
+    end
     local function editor()
         local item=selected
         if not item then note("Select a point or recording on Routes.") return end
@@ -4768,8 +6183,27 @@ function V.initUI()
         local i=math.clamp(V.node or 1,1,path and #path or 1)
         local n=path and path[i] or item
         local function edit()
-            assert(not (current or pending or paused or recording),"Stop before editing")
+            assert(V.editable(),"Stop before editing")
             assert(selected==item,"Selection changed")
+        end
+        row({"Point rules",showPage("Rules"),true},{path and "Re-record" or "Record over",function()
+            edit()
+            V.beginRecording(item)
+        end})
+        if not path then
+            row({"Update here",function()
+                edit()
+                local h,r=rig()
+                assert(h and (grounded(h) or h.SeatPart),"Stand on solid ground")
+                V.replaceRoute(item,{pos=feet(r),seat=h.SeatPart})
+                again()
+            end},{"Pick again",function()
+                edit()
+                V.restoreCamera()
+                picking={replace=item}
+                V.open("Routes")
+                say("Pick a new target for "..item.name)
+            end})
         end
         if path then
             row({"‹ Prev",function() V.node=math.max(1,i-1) again() end},
@@ -4787,11 +6221,12 @@ function V.initUI()
             n.pos,n.part,n.offset,n.seat,n.seated=q,nil,nil,nil,nil
             if path and path[i+1] and path[i+1].jump then path[i+1].from=q end
             if not path then V.capture(item) end
+            V.previewPath()
             redraw() again()
         end
         title("Position   •   X, Y, Z")
         local coords=field("X, Y, Z",string.format("%.3f, %.3f, %.3f",p.X,p.Y,p.Z))
-        row({"Apply XYZ",function()
+        local applyXYZ={"Apply XYZ",function()
             local values={}
             for part in coords.Text:gmatch("[^,%s]+") do
                 local num=tonumber(part)
@@ -4800,11 +6235,15 @@ function V.initUI()
             end
             assert(#values==3,"Enter exactly three coordinates")
             put(V.from(values))
-        end,true},{"Use here",function()
-            local h,r=rig()
-            assert(h and grounded(h),"Stand on solid ground")
-            put(feet(r))
-        end},{"Preview",function() V.previewPoint(item,p) end})
+        end,true}
+        local preview={"Preview",function() V.previewPoint(item,p,path and i) end}
+        if path then
+            row(applyXYZ,{"Use here",function()
+                local h,r=rig()
+                assert(h and grounded(h),"Stand on solid ground")
+                put(feet(r))
+            end},preview)
+        else row(applyXYZ,preview) end
         if path then
             title("Incoming movement")
             if i>1 then
@@ -4813,6 +6252,7 @@ function V.initUI()
                     n.jump=not n.jump
                     n.from=n.jump and path[i-1].pos or nil
                     path[i-1].takeoff=n.jump
+                    V.previewPath()
                     again()
                 end,n.jump})
             end
@@ -4841,19 +6281,16 @@ function V.initUI()
                     v.takeoff=path[k+1] and path[k+1].jump or nil
                     if v.jump and (k==a or insert and k==i+2) then v.from=path[k-1].pos end
                 end
+                V.previewPath()
                 redraw() again()
             end
             row({"Insert here after",function() change(i+1,i,true) end},
                 {"Delete point",confirmAction("Delete checkpoint",function() change(i,i) end),false,true})
             row({"Trim before",confirmAction("Trim start",function() change(1,i-1) V.node=1 again() end)},
                 {"Trim after",confirmAction("Trim end",function() change(i+1,#path) end)})
-            cycle("Playback entry",V.settings,"entry",V.enums.entry)
-        else
-            toggle("Capture camera when saving",V.settings,"captureCamera")
-            row({"Save facing now",function() edit() V.capture(item) say("Facing saved") end},
-                {"Clear facing",function() edit() item.face,item.view=nil,nil say("Facing removed") end})
-            cycle("Arrival direction",V.settings,"facing",V.enums.facing)
         end
+        row({"Save facing now",function() edit() V.capture(item) say("Facing saved") end},
+            {"Clear facing",function() edit() item.face,item.view=nil,nil say("Facing removed") end})
         title("Marker color   •   hex")
         local hex=field("87CEEB",item.color or "87CEEB")
         row({"Apply color",function()
@@ -4867,7 +6304,7 @@ function V.initUI()
         local k=isGroup and "group" or "routine"
         local activeItem=V.lookup(items,V[k])
         local function editable()
-            assert(not (current or pending or paused or recording),"Stop before editing")
+            assert(V.editable(),"Stop before editing")
             V.batch=nil
         end
         search()
@@ -5135,17 +6572,21 @@ function V.initUI()
         if not keep and Vector2 then page.CanvasPosition=Vector2.new(0,0) end
         y=2
         local p,s=V.page,V.settings
-        local parent={Editor="Routes",Players="Follow",Transfer="Profiles",Variation="Motion",Guide="Help"}
+        local parent={Editor="Routes",Rules="Routes",["Make group"]="Routes",Players="Follow",Transfer="Profiles",Variation="Motion",Guide="Help"}
         if p~="Menu" and p~="Guide" and p~="Profiles" and p~="Follow" then
             local dest=parent[p] or "Menu"
             local back=button(page,"‹ "..dest,0,y,.34,showPage(dest))
             back.TextColor3=sky
-            local name=label(page,p,112,y,-115,42)
+            local name=label(page,p,0,y,0,42)
+            name.Position=dim(.34,9,0,y)
+            name.Size=dim(.66,-12,0,42)
             name.Font=Enum.Font.GothamBold name.TextSize=16
             y=y+49
         end
         if p=="Menu" then home()
         elseif p=="Nearby players" then people()
+        elseif p=="Interactions" then interactions()
+        elseif p=="Sessions" then sessions()
         elseif p=="Server shutdown" and V.rng then
             title("RNG RollAttacks")
             if V.shutdownSignal then
@@ -5157,20 +6598,26 @@ function V.initUI()
             else
                 note("This client does not expose server shutdown notices. Rejoin manually if Roblox disconnects.")
             end
-            note("Save your profile before leaving. Run Auto Walker again in the new server. Autoload restores saved settings and waits for Start.")
+            note("Save your profile before leaving. Heavenly Macro must run again on the new server. Sessions controls autostart on profile autoload.")
         elseif p=="Guide" then guide()
         elseif p=="Help" then
             row({"Replay quick tour",function() V.guideStep=1 V.open("Guide") end,true})
             title("Walk or record")
             note("On Routes, Save here marks your feet. Pick target waits for a tap on the map. Surface uses the tap. Top of part aims for the center.")
             note("Tap Record walk, move by hand, then tap Save walk. Details lets you edit checkpoints. Start plays the selected route.")
+            title("Manage routes")
+            note("Use Edit to drag the ≡ handles. Use Select for groups, bulk rules or deletion. Details lets you update a point or re-record a walk.")
+            note("Global rules apply to all routes. A point rule stays in effect until you choose Use global.")
+            row({"Global rules",showPage("Global rules")},{"Groups",showPage("Groups")})
             title("Stay in control")
-            note("Move manually to interrupt travel. Drag the title, or tap minus to fold. Stop stays in the header while following, waiting or retrying.")
+            note("Recovery sets what manual movement does. Drag the title, or tap minus to fold. Stop stays in the header while following, waiting or retrying.")
             note("Map & path shows the route. Preview moves the camera temporarily. Tap Return to character to leave preview.")
             row({"Map & path",showPage("Map")},{"Recovery",showPage("Recovery")})
         elseif p=="Profiles" then profiles()
         elseif p=="Transfer" then transfer()
         elseif p=="Editor" then editor()
+        elseif p=="Make group" then makeGroup()
+        elseif p=="Rules" or p=="Global rules" then rules(p=="Global rules")
         elseif p=="Follow" then follow()
         elseif p=="Players" then players()
         elseif p=="Routines" or p=="Groups" then sequences(p=="Groups")
@@ -5184,6 +6631,8 @@ function V.initUI()
             pathControls()
             title("Saved points")
             cycle("Show",s,"markers",V.enums.markers)
+            toggle("Block avatar at target",s,"avatarMarkers")
+            note("Show its saved facing up close, while travelling or during Preview. Distant points stay small.")
             toggle("Names",s,"names")
             toggle("Distances",s,"distances")
             toggle("Direction arrows",s,"arrows")
@@ -5216,22 +6665,59 @@ function V.initUI()
             if s.idle then
                 note("For individual points. Enter the wait between small moves, such as 8s-1m.")
                 field("8s-22s",s.idleTime,function(t) s.idleTime=checkInterval(t) end)
+                toggle("Move in facing direction",s,"idleForward")
                 step("Step length",s,"idleDistance",.5,3,.25)
                 step("Move chance %",s,"idleChance",0,100,5)
                 step("Forward hop %",s,"idleJump",0,100,5)
             end
         elseif p=="Recovery" then
+            title("Manual movement")
+            cycle("When you steer",s,"manual",V.enums.manual,again)
+            note(s.manual=="Ignore" and "The macro keeps steering while you move." or s.manual=="Stop" and
+                "Steering ends the macro, including armed respawns." or "Steering pauses the macro. Tap Resume to continue.")
+            title("After arrival")
+            toggle("Switch routes on a timer",s,"switchRoutes",again)
+            if s.switchRoutes then
+                note("Wait here, then go to the next enabled route. Random playback shuffles. Single follows list order.")
+                field("Time at destination • 10s or 1m-3m",s.switchTime,function(t)
+                    assert(spawnState.parse(checkInterval(t))>=1,"Use at least 1 second")
+                    s.switchTime=t
+                end)
+            end
+            title("Playback and respawn")
             cycle("After death",s,"recovery",V.enums.recovery)
             cycle("Recording entry",s,"entry",V.enums.entry)
             note("Smart tries the start first, then a reachable checkpoint. Nearest checks nearby contacts first.",64)
             row({"Respawn delay & retry",showPage("Respawn")})
+            title("Repeated deaths")
+            cycle("Shorten wait",s,"deathBoost",V.enums.deathBoost,again)
+            if s.deathBoost~="Off" then
+                note("Applies when this many deaths occur within the window. Stop clears the count.")
+                step("Deaths",s,"deathCount",2,20,1)
+                step("Window • seconds",s,"deathWindow",5,600,5)
+                if s.deathBoost=="Seconds" then step("Subtract • seconds",s,"deathCut",1,120,1)
+                elseif s.deathBoost=="Percent" then step("Subtract %",s,"deathPercent",1,100,5) end
+            end
+            title("When stuck")
+            note("With Auto retry on, try these actions in order. Unavailable choices fall through. Retry requests an immediate rescan.")
+            step("Every N failures",s,"stuckAfter",1,20,1)
+            cycle("First",s,"stuckFirst",V.enums.stuckFirst,again)
+            cycle("Second",s,"stuckSecond",V.enums.stuckSecond,again)
+            cycle("Third",s,"stuckThird",V.enums.stuckThird,again)
+            note("Reset can kill your character. A game can handle Reset, Void or Enemy with its own recovery callback.")
+            if s.stuckFirst=="Void" or s.stuckFirst=="Enemy" or s.stuckSecond=="Void" or s.stuckSecond=="Enemy"
+                or s.stuckThird=="Void" or s.stuckThird=="Enemy" then
+                cycle("Recovery travel",s,"stuckTravel",V.enums.stuckTravel)
+                note("Within 120 studs, Void walks off a tagged HeavenlyVoid edge. Enemy approaches a living opponent. Tween needs Tween fallback. Teleport checks the corridor before moving.")
+            end
+            if not options.keepTrying and s.stuckAfter>3 then note("Turn on Keep trying for more than three retries.") end
         end
         if generation~=V.generation then return end
         page.CanvasSize=UDim2.fromOffset(0,y+14)
         if V.live then V.live() end
         if not keep then
-            page.Position=UDim2.fromOffset(13,189)
-            animate(page,{Position=UDim2.fromOffset(7,189)},.15)
+            page.Position=UDim2.fromOffset(13,V.viewTop)
+            animate(page,{Position=UDim2.fromOffset(7,V.viewTop)},.15)
         end
     end
     V.applyStyle()
@@ -5243,7 +6729,7 @@ local function resetCharacter(char)
     V.restoreCamera()
     if char and char~=player.Character and player.Character and (not current or current.char~=char) then return end
     spawnState.removing=char or player.Character
-    if current then spawnState.interrupt(current) end
+    spawnState.loseCharacter()
     if recording then finishRecord() end
     picking=false
     if pending then
@@ -5257,17 +6743,16 @@ end
 local function spawned(char)
     if char~=player.Character then return end
     spawnState.removing=nil
-    if current and current.char~=char then spawnState.interrupt(current) end
-    local skip=spawnState.skip
-    spawnState.skip=nil
-    if pending or current or paused or recording or skip then return end
-    local item=auto and V.chooseNext(mode,last)
-    if item then spawnState.queue(item,"idle") else say("Ready") end
+    if current and current.char~=char or V.armed and V.armed.char~=char
+        or pending and pending.living and pending.living~=char then spawnState.loseCharacter() end
+    if not (pending or current or V.armed or paused or recording or V.rejoining) then say("Ready") end
 end
 function spawnState.advance(ticket)
     local item=ticket.item
     if not V.contains(item) then stop("Route unavailable") return end
     local h,root=rig()
+    if h then ticket.living=player.Character
+    elseif ticket.living then spawnState.loseCharacter() end
     if not h or not (grounded(h) or seated(h)) then
         ticket.readyAt=nil
         say("Waiting for character  ·  "..item.name)
@@ -5279,7 +6764,8 @@ function spawnState.advance(ticket)
     end
     local left=math.ceil(ticket.readyAt+ticket.delay-os.clock())
     if left>0 then
-        say("Starting in "..spawnState.format(left).." · "..item.name)
+        local boosted=ticket.delay<ticket.baseDelay and "Fast restart in " or "Starting in "
+        say(boosted..spawnState.format(left).." · "..item.name)
         return
     end
     pending=nil
@@ -5296,11 +6782,15 @@ listen(Run.Heartbeat,function(dt)
         elapsed=0
         if recording then sample(recording) end
         if current and not valid(current) then spawnState.interrupt(current) end
+        if V.armed and not rig() then spawnState.loseCharacter() end
         if pending then spawnState.advance(pending) end
     end
     if preview>=.2 then
+        V.sampling,V.people=true,nil
         preview=0 castChar=nil updateMarker()
+        if current or V.armed then spawnState.monitor() end
         if V.tick then V.tick() end
+        V.sampling,V.people=nil,nil
         if V.dirty and os.clock()-V.dirty>5 and not V.writing then
             if not pcall(V.flush) then V.dirty=os.clock()+25 say("Learning unsaved • check Profiles") end
         end
@@ -5309,12 +6799,13 @@ end)
 cleanup=function()
     if disposed then return end
     disposed=true
+    if V.endSessionTimers then V.endSessionTimers() end
     cancelRun()
+    V.endReorder(false)
     if V.clear then V.clear() end
     pcall(V.flush)
     Run:UnbindFromRenderStep(binding)
     for _,c in ipairs(connections) do c:Disconnect() end
-    if marker then marker:Destroy() end
 end
 listen(shutdown.Event,cleanup)
 listen(gui.Destroying,cleanup)
@@ -5328,7 +6819,12 @@ end)
 redraw()
 V.boot()
 V.initReconnect()
+V.watchPrompts()
 V.open(V.db.guided and "Routes" or "Guide")
+if V.settings.autoStart and V.active and V.active==V.db.auto then
+    local route=mode=="Random" and V.chooseNext("Random") or selected
+    if route then start(route) else say("Autostart • choose an enabled route") end
+end
 if not V.settings.reduced then
     local size=panel.Size
     panel.Size=UDim2.fromOffset(size.X.Offset,91)

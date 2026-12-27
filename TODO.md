@@ -2,6 +2,11 @@
 
 The active milestone covers Percentage Speed Boost, Auto Walker and the controls they need. Broader feature ideas remain deferred. These are design and research notes for Roblox experiences where the developer controls the gameplay. No upstream scripts were executed.
 
+## Heavenly Macro
+
+- [ ] Complete the live device and server checks in [HANDOFF.md](HANDOFF.md).
+- [ ] Add [UI clicks linked to points](TODO/UI-click-macros.md) in a later release.
+
 ## Auto Walker V2 follow-up
 
 - [x] Implement the two-bridge search, moving-player Follow, Mobile and PC steering, live plans, filtered destinations and the task-based UI in the standalone client. Exercise them offline with both Lua and Luau.

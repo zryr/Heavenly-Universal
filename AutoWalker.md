@@ -1,4 +1,4 @@
-# Heavenly Universal · Auto Walker V2
+# Heavenly Universal · Heavenly Macro
 
 [AutoWalker.lua](AutoWalker.lua) is a single client entry point. For a Studio experience you control, use it as a LocalScript under StarterPlayer → StarterPlayerScripts. The test course is optional. No other scripts in the repository are required.
 
@@ -7,6 +7,15 @@ For a host with client-side HTTP and dynamic Lua loading, the branch launcher tr
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/zryr/Heavenly-Universal/main/AutoWalker.lua"))()
 ```
+
+## New controls
+
+- **Menu → Global rules** sets defaults. **Point rules** overrides only the fields you change. Use global clears that exception. Turning camera capture on for a point saves the current view. In Human Mode, Idle can step in the current facing direction and return. It checks the path, footing and braking room first.
+- **Routes → Select** lets you tap routes in order for Group, Rules or Delete. Open Edit to drag the handle. Details offers Update here, Pick again and Record over or Re-record. Replacement preserves references. Map & path shows a block avatar and forward arrow at the active point, nearby or in preview.
+- **Recovery** sets manual steering, timed switching at arrival, faster waits after repeated deaths, and three ordered actions on a stuck route. Stop clears the run and its death count. ARMED means the macro can act again after arrival. Pause suspends playback.
+- **Interactions** uses visible, enabled proximity prompts on the route or on arrival. Arrival can repeat 1–20 times. Instant respects the minimum hold required by the game. A local attempt does not prove the server accepted it.
+- **Sessions** can rejoin or seek another server on a fixed or random timer during playback. Staff hop checks new arrivals for configured user IDs or a true Staff attribute. Both features start off. Enable Start playback automatically, save the profile and choose Autoload to start on launch. Without files the macro attempts to carry that one profile through Roblox teleport settings. The receiving server must run Heavenly Macro.
+- **Stuck recovery** can retry, switch, reset the avatar, approach an opponent or use a tagged void. Choose Walk, Tween or Teleport. Tween requires Tween fallback. Travel searches within 120 studs. For a void, tag a BasePart HeavenlyVoid at a safe lip up to four studs over the floor, facing a clear drop at least 24 studs deep three studs ahead. A local PlayerGui BindableFunction named HeavenlyMacroRecovery can instead handle Reset, Void and Enemy. It receives the action, route ID and retry number and has 1.5 seconds to return true.
 
 ## First run
 
@@ -17,11 +26,13 @@ Tap **Skip tour** to go straight to Routes. Replay it under **Menu → Help & qu
 3. Tap **Edit** for naming, copying, reordering or deleting. **Details** opens position, facing, color and checkpoint tools. Search filters the visible list without changing the playback order.
 4. Open **Profiles**, enter a name and tap **Save as**. Use **Update** to replace a selected saved profile. A blank profile starts empty. Loading, importing and setting an autoload profile are separate actions.
 
-Drag the title to move the panel. Minimize with the minus button. Manual movement cancels active navigation. **Appearance** controls scale, panel opacity and reduced motion.
+Drag the title to move the panel. Minimize with the minus button. Manual movement pauses by default. **Appearance** controls scale, panel opacity and reduced motion.
 
 ## Choosing spots by nearby players
 
-Open **Menu → Nearby players**. The first two lines show the selected count and how many enabled routes qualify. Set a radius of 1–250 studs. Each visible, living player other than yourself contributes one estimated foot position in a 3D sphere around the destination. A recording uses its last point in the current playback direction. Unreplicated avatars cannot be counted. A floor above a point can count if it is inside the radius.
+Open **Menu → Nearby players**. Choose Point for a destination sphere or Whole route to count each player once along the recording or direct approach to a single point. The radius overlay displays up to 32 segments near you. Highlights show up to 16 nearby characters. Opponents excludes non-neutral teammates. Prefer Fewer or More and enable Only pick the best count for strict selection. Automatic switching seeks a better route above the threshold, or below it for More. A cooldown limits switching. Fair shuffle reduces the odds of frequent stops across the last 12 arrivals.
+
+In Point mode, the first two lines show the selected count and how many enabled routes qualify. Set a radius of 1–250 studs. Each visible, living player other than yourself contributes one estimated foot position in a 3D sphere around the destination. A recording uses its last point in the current playback direction. Unreplicated avatars cannot be counted. A floor above a point can count if it is inside the radius.
 
 - **Allow** cycles through Any, At most, At least, Exactly and Range. Bounds are inclusive. Use Exactly 0 for empty spots. An excluded route cannot start. Next skips it, detours exclude it, and routines use the step's failure policy if the destination is excluded at entry. A changed limit during a walk stops movement on the next grounded check, outside jumps and tweens. Follow remains independent.
 - **Prefer** can favor Fewer or More. Boost ranges from 1× to 10×. For example, with a 4× boost and two eligible choices with different counts, the preferred one gets an 80% chance. Intermediate counts receive proportional weights. Equal counts have equal chances. Groups are weighted by the first eligible member, then play in their chosen order. Random playback avoids repeating the previous choice when alternatives exist.
@@ -33,7 +44,7 @@ Only [RNG RollAttacks](https://www.roblox.com/games/119338513416973/) has **Menu
 
 **Rejoin** asks Roblox matchmaking to put you back in the place. **Server hop** first checks a page of public servers, skipping the old instance and full servers. If no suitable ID arrives in three seconds it uses ordinary matchmaking. Stop cancels pending work before dispatch. A failed initialization can retry matchmaking after 3 and 6 seconds, for three attempts total. The tool never treats ordinary kicks, idle removal or network loss as shutdown.
 
-This is best effort. Roblox restricts access to the shutdown signal and error code in normal LocalScripts. When the host exposes neither, the menu says so. Recovery requires a shutdown or developer maintenance notification (288 or 274), a still-running client, and permission for [client teleport](https://create.roblox.com/docs/reference/engine/classes/TeleportService#Teleport). Roblox can close the client or reject a request. Once Roblox accepts a teleport, Stop cannot recall it. The standalone client does not inject itself into a new session. Run the launcher again and load the saved profile there.
+This is best effort. Roblox restricts access to the shutdown signal and error code in normal LocalScripts. When the host exposes neither, the menu says so. Recovery requires a shutdown or developer maintenance notification (288 or 274), a still-running client, and permission for [client teleport](https://create.roblox.com/docs/reference/engine/classes/TeleportService#Teleport). Roblox can close the client or reject a request. Once Roblox accepts a teleport, Stop cannot recall it. The standalone client does not inject itself into a new session. The receiving server must run the script or you must rerun the launcher. Sessions controls automatic playback.
 
 ## Movement and recovery
 
@@ -43,7 +54,7 @@ A jump record contains measured takeoff and target coordinates, velocity when ex
 
 - **Menu → Diagnostics** shows phase, recent observations, estimated capability and retry behavior. Enable the overlay for planned takeoffs and landings. **Show trace JSON** gives a copyable snapshot with up to 16 recent events. Review the coordinates before sharing it. **Reset learning** clears calibration, leaving routes intact.
 - **Menu → Recovery** selects restart, checkpoint resume, next, random, restart routine or continue routine. Start waits for a living grounded or seated character. The **Respawn** checkbox controls the delay once the character is ready. Use whole seconds or units like `5s`, `20s-2m` and `30m-1h`. The separate idle respawn setting can begin a route after an otherwise idle respawn.
-- Retries use 1, 2 and 4 seconds. Keep trying extends the delay to 10, 20, 40 and finally 60 seconds between attempts. Stop cancels the active ticket. Movement requires a running client.
+- Retries use 0.4, 0.8 and 1.6 seconds. Keep trying extends the delay to 3, 5 and finally 8 seconds. Stop cancels the active ticket. Movement requires a running client.
 - **Smart** tries the recording start first and checks other reachable contacts before tween fallback. **Beginning** always uses the first checkpoint in the chosen direction. **Nearest** prefers nearby checkpoints. Entry probes are limited to eight grounded candidates. A recorded jump is attached to its incoming segment. Use Details to edit an existing point, switch the incoming jump, add a wait, insert your current position, delete, or trim. The editor uses original recording order. Reverse playback builds a separate path.
 
 ## Workflows
@@ -70,7 +81,7 @@ Profiles store up to 60 routes with stable IDs, settings, ordered groups, routin
 
 When the host provides `isfile`, `readfile` and `writefile`, the script uses `Heavenly-<game>-<place>-<user>.json` and a verified .bak.json backup. Loading checks scope, version, numeric bounds and references. The reader accepts scoped V1 route data with XYZ triples. The client rereads the backup and primary bytes before confirming a write. When recovering, it protects the only verified backup from another failed write. Catalog size is limited to 4,000,000 bytes. If both copies are unreadable the script uses session storage and leaves the originals alone. A backup can be one revision behind.
 
-Respawning keeps the current workspace, including unsaved edits. Closing or rerunning the client discards those edits. Autoload restores the chosen saved profile without starting travel. The separate idle respawn setting applies on subsequent character spawns.
+Respawning keeps the current workspace, including unsaved edits. Closing or rerunning the client discards those edits. Autoload waits for Start unless automatic playback was explicitly saved. Once armed, the respawn setting applies on subsequent character spawns until Stop.
 
 **Session only** means the current client has no durable file storage. Standard Studio LocalScripts use this mode. Copy the JSON export before closing the session. Manual changes need Save as or Update. Learning is flushed on a short delay and at clean shutdown when storage is available. An abrupt close can lose the latest observations. There is no cloud sync.
 
@@ -98,7 +109,7 @@ The reference was `8c49040`. In the 190-stud fixture the mesh failed twice. The 
 | Islands and approaches | 378 / 378 | 324 staggered island and 54 long approach trials. |
 | Variable movement physics | 48 / 48 | Speed, acceleration, gravity, frame spacing and contact delay. |
 
-The bridge matrix uses a point avatar with acceleration at 20 Hz. The latest first motion was frame 39. The largest whole crossing used 29,384 mock rays, including planning and travel. Separate tests remove a bridge before or during a run, block headroom, use a stale or unavailable mesh, cancel a plan, restart quickly and compare live-path on and off frame by frame.
+The bridge matrix uses a point avatar with acceleration at 20 Hz. The latest first motion was frame 40. The largest whole crossing used 29,420 mock rays, including planning and travel. Separate tests remove a bridge before or during a run, block headroom, use a stale or unavailable mesh, cancel a plan, restart quickly and compare live-path on and off frame by frame.
 
 A follow stop means a transition below 0.05 movement input after starting, while over 10 studs away. V2 repeatedly cancelled when the target moved over 6 studs, braked and waited through replanning plus a 0.35-second follow delay. The new controller steers over checked local floor and escalates to pathfinding around obstructions. Same target paths at 20 Hz follow.
 
